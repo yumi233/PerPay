@@ -1,5 +1,6 @@
 import { readCheckoutInitial } from "./checkout-view-fixture.ts";
 import assert from "node:assert/strict";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import fs, { mkdtempSync, rmSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -154,7 +155,7 @@ describe("health endpoints", () => {
           inFlight: false,
           lastAttemptAt: collectionNow,
           lastSuccessAt:
-            collectionNow - settings.instanceSnapshot().provider!.maximumSuccessAgeMilliseconds,
+            collectionNow - settings.collectionPolicy().maximum_success_age_seconds * 1_000,
           lastErrorCode: null,
           consecutiveFailures: 0,
         }),
@@ -204,7 +205,7 @@ describe("health endpoints", () => {
           inFlight: false,
           lastAttemptAt: collectionNow,
           lastSuccessAt:
-            collectionNow - settings.instanceSnapshot().provider!.maximumSuccessAgeMilliseconds - 1,
+            collectionNow - settings.collectionPolicy().maximum_success_age_seconds * 1_000 - 1,
           lastErrorCode: "remote_authorization_failed",
           consecutiveFailures: 4,
         }),
@@ -1183,7 +1184,7 @@ describe("order HTTP contract", () => {
         "reconciliation_not_ready",
       );
 
-      collectionNow += settings.instanceSnapshot().provider!.maximumSuccessAgeMilliseconds + 1;
+      collectionNow += settings.instanceView().collection_policy.maximum_success_age_seconds * 1_000 + 1;
       collectionState = "degraded";
       collectionLastErrorCode = "remote_authorization_failed";
       collectionConsecutiveFailures = 4;
@@ -1316,7 +1317,7 @@ describe("order HTTP contract", () => {
 
       reconciliationState = "degraded";
       reconciliationLastSuccessAt =
-        collectionNow - settings.instanceSnapshot().provider!.maximumSuccessAgeMilliseconds - 1;
+        collectionNow - settings.instanceView().collection_policy.maximum_success_age_seconds * 1_000 - 1;
       const staleReconciliation = await ready.request(target, {
         method: "POST",
         headers: {
@@ -1628,18 +1629,36 @@ describe("order HTTP contract", () => {
       assert.equal(stylesheet.status, 200);
       assert.equal(stylesheet.headers.get("cache-control"), "public, max-age=31536000, immutable");
       assert.ok(stylesheet.headers.get("etag"));
-      const alipayIcon = await app.request(WEB_ASSET_URLS.alipayIcon);
-      assert.equal(alipayIcon.status, 200);
-      assert.equal(alipayIcon.headers.get("content-type"), "image/png");
-      assert.deepEqual(
-        [...new Uint8Array(await alipayIcon.arrayBuffer()).slice(0, 8)],
-        [137, 80, 78, 71, 13, 10, 26, 10],
-      );
       const notModified = await app.request(
         WEB_ASSET_URLS.checkoutStylesheet,
         { headers: { "if-none-match": stylesheet.headers.get("etag")! } },
       );
       assert.equal(notModified.status, 304);
+      const raw = Buffer.from(await stylesheet.arrayBuffer());
+      const etags = new Set([stylesheet.headers.get("etag")]);
+      for (const [accept, coding] of [["gzip, br", "br"], ["br;q=0, gzip", "gzip"]] as const) {
+        const compressed = await app.request(WEB_ASSET_URLS.checkoutStylesheet, {
+          headers: { "accept-encoding": accept, "if-none-match": stylesheet.headers.get("etag")! },
+        });
+        assert.equal(compressed.status, 200);
+        assert.equal(compressed.headers.get("vary"), "Accept-Encoding");
+        assert.equal(compressed.headers.get("content-encoding"), coding);
+        const body = Buffer.from(await compressed.arrayBuffer());
+        assert.ok(body.length < raw.length);
+        assert.deepEqual(coding === "br" ? brotliDecompressSync(body) : gunzipSync(body), raw);
+        const etag = compressed.headers.get("etag")!;
+        etags.add(etag);
+        const cached = await app.request(WEB_ASSET_URLS.checkoutStylesheet, {
+          headers: { "accept-encoding": accept, "if-none-match": etag },
+        });
+        assert.equal(cached.status, 304);
+        assert.equal(cached.headers.get("vary"), "Accept-Encoding");
+      }
+      assert.equal(etags.size, 3);
+      const unsupported = await app.request(WEB_ASSET_URLS.checkoutScript, {
+        headers: { "accept-encoding": "*;q=0" },
+      });
+      assert.equal(unsupported.status, 406);
 
       const closeTarget = `/api/v1/orders/${createdBody.data.order_id}/actions/close`;
       const closed = await app.request(closeTarget, {

@@ -164,15 +164,6 @@ export interface RawErrorEvidence extends Omit<RawPageEvidence, "signatureVerifi
   readonly signatureVerified: boolean | null;
 }
 
-export class LedgerPageReconfirmationRequiredError extends Error {
-  readonly code = "pagination_reconfirmation_required";
-
-  constructor() {
-    super("retired provider request requires another matching signed response");
-    this.name = "LedgerPageReconfirmationRequiredError";
-  }
-}
-
 export interface RecordLedgerPageInput {
   readonly ingestRunId: string;
   readonly page: AccountLogPage | AccountLogPageInput;
@@ -439,9 +430,14 @@ export type RecordSegmentPageResult =
     };
 
 export type PageNormalizationResult =
-  | { readonly kind: "created"; readonly entry: LedgerEntry; readonly rawEventId: string }
+  | { readonly kind: "created"; readonly entry: LedgerEntry; readonly rawEventId: string; readonly conflict?: LedgerConflict }
   | { readonly kind: "duplicate"; readonly entry: LedgerEntry; readonly rawEventId: string }
-  | { readonly kind: "archived_duplicate"; readonly ledgerEntryId: string; readonly archiveId: string; readonly rawEventId: string }
+  | {
+      readonly kind: "archived_duplicate";
+      readonly ledgerEntryId: string;
+      readonly archiveId: string;
+      readonly rawEventId: string;
+    }
   | { readonly kind: "conflict"; readonly conflict: LedgerConflict; readonly rawEventId: string }
   | { readonly kind: "isolated"; readonly conflict: LedgerConflict; readonly rawEventId: string };
 
@@ -677,27 +673,6 @@ export interface SemanticFingerprintFacts {
   readonly merchantOrderNo: string | null;
   readonly transMemo: string | null;
   readonly otherAccount: string | null;
-}
-
-/**
- * The v4 ledger did not persist timestamp precision. Keep its identity
- * algorithm available solely for validating and backing up those databases.
- */
-export function legacySemanticFingerprintV1(input: SemanticFingerprintFacts): string {
-  return sha256(
-    JSON.stringify([
-      "perpay:ledger-semantic:v1",
-      input.externalEventId,
-      input.occurredAt,
-      input.amountCents,
-      input.direction,
-      input.currency ?? "CNY",
-      input.alipayOrderNo,
-      input.merchantOrderNo,
-      input.transMemo,
-      input.otherAccount,
-    ]),
-  );
 }
 
 export function semanticFingerprint(input: SemanticFingerprintFacts & {

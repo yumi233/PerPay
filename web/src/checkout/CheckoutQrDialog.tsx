@@ -1,5 +1,5 @@
 import type { RefObject } from "react";
-import { Check, Copy, Download, X } from "lucide-react";
+import { AlertCircle, Check, Copy, Download, X } from "lucide-react";
 import { Button } from "../components/ui/button";
 import {
   Dialog,
@@ -31,10 +31,17 @@ export default function CheckoutQrDialog({
   copying = false,
   copied = false,
   saving = false,
-  actionsDisabled = false,
+  merchantName,
+  orderSuffix,
+  countdown,
+  pauseHeading,
+  pauseMessage,
   actionMessage = "",
   qrMessages = DEFAULT_QR_MESSAGES,
   brandAccent = "default",
+  customBrandColor = false,
+  logoCenterUrl = null,
+  onLogoError,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -48,50 +55,97 @@ export default function CheckoutQrDialog({
   copying?: boolean;
   copied?: boolean;
   saving?: boolean;
-  actionsDisabled?: boolean;
+  merchantName: string | null;
+  orderSuffix: string | null;
+  countdown: string | null;
+  pauseHeading: string;
+  pauseMessage: string | null;
   actionMessage?: string;
   qrMessages?: CheckoutMessages["qr"];
   brandAccent?: CheckoutBrandAccent;
+  customBrandColor?: boolean;
+  logoCenterUrl?: string | null;
+  onLogoError?: () => void;
 }) {
-  const showActions = Boolean(onCopy || onSave);
+  const showActions = !pauseMessage && Boolean(onCopy || onSave);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         className="checkout-qr-dialog"
-        data-checkout-accent={brandAccent !== "default" ? brandAccent : undefined}
+        data-checkout-accent={
+          customBrandColor ? "custom" : brandAccent !== "default" ? brandAccent : undefined
+        }
         showCloseButton={false}
         finalFocus={finalFocus}
       >
         <DialogHeader className="checkout-qr-header">
           <DialogTitle>{qrMessages.dialogTitle}</DialogTitle>
           <DialogClose
-            render={<Button variant="ghost" size="icon-sm" aria-label={qrMessages.dialogCloseAria} />}
+            render={
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={qrMessages.dialogCloseAria}
+              />
+            }
           >
             <X aria-hidden="true" />
           </DialogClose>
         </DialogHeader>
         <div className="checkout-qr-body">
           <div className="checkout-qr-stage" data-qr-dialog-body>
-            <img
-              src={qrSource}
-              width={640}
-              height={640}
-              fetchPriority="low"
-              className="rounded-lg bg-white"
-              alt={qrMessages.dialogAlt}
-              data-qr-dialog-image
-              onError={onImageError}
-            />
+            {pauseMessage ? (
+              <div className="flex max-w-xs flex-col items-center gap-2 text-center" role="alert">
+                <AlertCircle className="size-8" aria-hidden="true" />
+                <strong>{pauseHeading}</strong>
+                {pauseMessage !== pauseHeading && <span className="text-sm">{pauseMessage}</span>}
+              </div>
+            ) : logoCenterUrl ? (
+              <div className="checkout-qr-stage-box">
+                <img
+                  src={qrSource}
+                  width={640}
+                  height={640}
+                  fetchPriority="low"
+                  className="rounded-lg bg-white"
+                  alt={qrMessages.dialogAlt}
+                  data-qr-dialog-image
+                  onError={onImageError}
+                />
+                <span className="checkout-qr-logo-badge checkout-qr-logo-badge-lg" aria-hidden="true">
+                  <img src={logoCenterUrl} alt="" onError={onLogoError} />
+                </span>
+              </div>
+            ) : (
+              <img
+                src={qrSource}
+                width={640}
+                height={640}
+                fetchPriority="low"
+                className="rounded-lg bg-white"
+                alt={qrMessages.dialogAlt}
+                data-qr-dialog-image
+                onError={onImageError}
+              />
+            )}
           </div>
           <div className="checkout-qr-information">
+            {(merchantName || countdown || orderSuffix) && (
+              <div className="flex w-full min-w-0 flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs tabular-nums">
+                {merchantName && <span className="max-w-full truncate font-medium" title={merchantName}>{merchantName}</span>}
+                {orderSuffix && <span className="shrink-0 font-mono text-muted-foreground">#{orderSuffix}</span>}
+                {countdown && !pauseMessage && <span className="shrink-0" role="timer">{countdown}</span>}
+              </div>
+            )}
             <p
               className="checkout-qr-amount text-center text-2xl font-semibold tracking-tight whitespace-nowrap tabular-nums"
               data-checkout-money-digits={amountIntegerDigits}
             >
               {formattedAmount}
             </p>
-            <DialogDescription>
-              {qrMessages.dialogDescription}
+            <DialogDescription className={pauseMessage ? "sr-only" : "checkout-qr-dialog-description"}>
+              {pauseMessage ?? (actionMessage ? null : qrMessages.dialogDescription)}
+              <span role="status" data-qr-dialog-status>{actionMessage}</span>
             </DialogDescription>
             {showActions && (
               <div
@@ -103,8 +157,8 @@ export default function CheckoutQrDialog({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="min-w-[6.75rem]"
-                    disabled={actionsDisabled || copying || saving}
+                    className="min-w-[7.5rem]"
+                    disabled={copying || saving}
                     aria-busy={copying || undefined}
                     onClick={onCopy}
                   >
@@ -123,8 +177,8 @@ export default function CheckoutQrDialog({
                     type="button"
                     variant="default"
                     size="sm"
-                    className="min-w-[6.75rem]"
-                    disabled={actionsDisabled || saving || copying}
+                    className="min-w-[7.5rem]"
+                    disabled={saving || copying}
                     aria-busy={saving || undefined}
                     onClick={onSave}
                   >
@@ -137,15 +191,6 @@ export default function CheckoutQrDialog({
                   </Button>
                 )}
               </div>
-            )}
-            {showActions && (
-              <p
-                className="checkout-qr-dialog-status text-center text-xs leading-5 text-muted-foreground"
-                role="status"
-                data-qr-dialog-status
-              >
-                {actionMessage || "\u00A0"}
-              </p>
             )}
           </div>
         </div>

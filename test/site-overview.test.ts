@@ -10,11 +10,7 @@ import { createSitePaymentFixture } from "./site-payment-fixture.ts";
 const DAY_MILLISECONDS = 86_400_000;
 
 describe("website overview period and global amount scale", () => {
-  for (const { days, firstDate } of [
-    { days: 7, firstDate: "2026-01-10" },
-    { days: 30, firstDate: "2025-12-18" },
-    { days: 90, firstDate: "2025-10-19" },
-  ]) {
+  for (const days of [7, 30, 90]) {
     it(`returns a ${days}-day Shanghai period with exclusive event boundaries and isolated totals`, () => {
       withFixture((database, connection) => {
         const now = Date.parse("2026-01-16T00:00:00+08:00");
@@ -60,8 +56,7 @@ describe("website overview period and global amount scale", () => {
         `);
 
         const result = siteOverview(database, new URLSearchParams({ range: String(days) }), now);
-        assert.deepEqual(result.period, { from: firstDate, to: "2026-01-16" });
-        assert.equal(result.max_confirmed_amount_cents, 1499);
+        assert.equal(result.total_confirmed_amount_cents, 1639);
         assert.deepEqual(result.data.map(site => site.client_id), ["alpha", "beta", "empty"]);
         assert.equal(result.page.next_cursor, null);
         const [alpha, beta, empty] = result.data;
@@ -93,12 +88,11 @@ describe("website overview period and global amount scale", () => {
         { now: "2028-02-28T16:00:00.000Z", first: "2028-02-23", last: "2028-02-29" },
       ]) {
         const result = siteOverview(database, new URLSearchParams("range=7"), Date.parse(boundary.now));
-        assert.deepEqual(result.period, { from: boundary.first, to: boundary.last });
-        assert.equal(result.max_confirmed_amount_cents, 0);
+        assert.equal(result.total_confirmed_amount_cents, 0);
         assert.deepEqual(result.data, []);
         assert.equal(result.page.next_cursor, null);
       }
-      assert.deepEqual(siteOverview(database, new URLSearchParams(), Date.parse("2026-01-16T00:00:00+08:00")).period, { from: "2025-12-18", to: "2026-01-16" });
+      assert.equal(siteOverview(database, new URLSearchParams(), Date.parse("2026-01-16T00:00:00+08:00")).total_confirmed_amount_cents, 0);
     });
   });
 
@@ -110,8 +104,7 @@ describe("website overview period and global amount scale", () => {
       addConfirmation(connection, "deleted", "deleted-order", now, 999999);
 
       const result = siteOverview(database, new URLSearchParams("range=7"), now);
-      assert.equal(result.max_confirmed_amount_cents, 0);
-      assert.deepEqual(result.period, { from: "2026-01-10", to: "2026-01-16" });
+      assert.equal(result.total_confirmed_amount_cents, 0);
       assert.equal(result.data.length, 1);
       assert.equal(result.data[0]!.confirmed_count, 0);
       assert.equal(result.data[0]!.confirmed_amount_cents, 0);
@@ -130,26 +123,22 @@ describe("website overview period and global amount scale", () => {
 
       const first = siteOverview(database, new URLSearchParams("range=7&limit=1"), before);
       assert.ok(first.page.next_cursor);
-      assert.deepEqual(first.period, { from: "2026-01-10", to: "2026-01-16" });
-      assert.equal(first.max_confirmed_amount_cents, 5000);
+      assert.equal(first.total_confirmed_amount_cents, 5200);
       assert.equal(first.data[0]!.confirmed_amount_cents, 5000);
       const nextQuery = new URLSearchParams({ range: "7", limit: "1", cursor: first.page.next_cursor });
       const sameDay = siteOverview(database, nextQuery, before);
-      assert.deepEqual(sameDay.period, first.period);
-      assert.equal(sameDay.max_confirmed_amount_cents, first.max_confirmed_amount_cents);
+      assert.equal(sameDay.total_confirmed_amount_cents, first.total_confirmed_amount_cents);
       assert.equal(sameDay.data[0]!.confirmed_amount_cents, 200);
 
       const nextDay = siteOverview(database, nextQuery, after);
-      assert.deepEqual(nextDay.period, { from: "2026-01-11", to: "2026-01-17" });
-      assert.notDeepEqual(nextDay.period, first.period);
       assert.equal(nextDay.data[0]!.client_id, "beta");
       assert.equal(nextDay.data[0]!.confirmed_amount_cents, 1100);
-      assert.equal(nextDay.max_confirmed_amount_cents, 1100);
+      assert.equal(nextDay.total_confirmed_amount_cents, 1100);
       assert.equal(nextDay.page.next_cursor, null);
     });
   });
 
-  it("uses one schema capability check and five bounded data queries across ranges, searches and pages", (t) => {
+  it("uses one schema capability check and skips page-only data queries for empty results across ranges, searches and pages", (t) => {
     withFixture((database, connection) => {
       const now = Date.parse("2026-01-16T12:00:00+08:00");
       const clientIds = Array.from({ length: 24 }, (_, index) => `site-${String(index).padStart(3, "0")}`);
@@ -179,18 +168,17 @@ describe("website overview period and global amount scale", () => {
         return statement;
       });
 
-      const readPage = (query: string, expectedSites: number, days: number) => {
+      const readPage = (query: string, expectedSites: number, _days: number) => {
         prepared.length = 0;
         executed.length = 0;
         const result = siteOverview(database, new URLSearchParams(query), now);
         assert.equal(result.data.length, expectedSites);
-        assert.equal(prepared.length, 6);
-        assert.equal(executed.length, 6);
+        const expectedStatements = expectedSites === 0 ? 3 : 6;
+        assert.equal(prepared.length, expectedStatements);
+        assert.equal(executed.length, expectedStatements);
         assert.match(executed[0]!, /sqlite_schema/);
         assert.deepEqual(executed, prepared);
-        assert.equal(Date.parse(result.period.to) - Date.parse(result.period.from), (days - 1) * DAY_MILLISECONDS);
-        assert.equal(result.period.to, "2026-01-16");
-        assert.equal(result.max_confirmed_amount_cents, 1100000);
+        assert.equal(result.total_confirmed_amount_cents, 1130000);
         for (const site of result.data) {
           const index = clientIds.indexOf(site.client_id);
           assert.notEqual(index, -1);
@@ -211,8 +199,6 @@ describe("website overview period and global amount scale", () => {
       const second = readPage(`q=Batch&range=30&limit=10&cursor=${encodeURIComponent(first.page.next_cursor)}`, 10, 30);
       assert.ok(second.page.next_cursor);
       const last = readPage(`q=Batch&range=30&limit=10&cursor=${encodeURIComponent(second.page.next_cursor)}`, 4, 30);
-      assert.deepEqual(second.period, first.period);
-      assert.deepEqual(last.period, first.period);
       assert.equal(last.page.next_cursor, null);
       assert.deepEqual([...first.data, ...second.data, ...last.data].map(site => site.client_id), clientIds);
       const noMatches = readPage("q=missing&range=7", 0, 7);
@@ -247,13 +233,35 @@ describe("website overview period and global amount scale", () => {
                ('ex-top-1', 'o-top-1', ?, 'OPEN')
       `).run(now, now, now);
 
+      for (const sort_by of ["client_id", "amount", "work_items"]) {
+        const params = new URLSearchParams({ sort_by, limit: "1", accepting_orders: "false" });
+        const paused = siteOverview(database, params, now);
+        assert.deepEqual(paused.data.map(site => site.client_id), ["s-zero-paused"]);
+        assert.equal(paused.page.next_cursor, null);
+        assert.equal(paused.total_accepting_sites, 4);
+        assert.equal(paused.total_sites, 5);
+        assert.equal(paused.total_confirmed_amount_cents, 13500);
+        params.set("accepting_orders", "true");
+        const first = siteOverview(database, params, now);
+        assert.ok(first.page.next_cursor);
+        params.set("cursor", first.page.next_cursor);
+        assert.notEqual(siteOverview(database, params, now).data[0]?.client_id, first.data[0]?.client_id);
+        params.set("accepting_orders", "false");
+        assert.throws(() => siteOverview(database, params, now), /游标/);
+        params.delete("cursor");
+        params.set("q", "Active");
+        assert.equal(siteOverview(database, params, now).data.length, 0);
+      }
+      for (const query of ["accepting_orders=", "accepting_orders=1", "accepting_orders=true&accepting_orders=false"]) {
+        assert.throws(() => siteOverview(database, new URLSearchParams(query), now), /无效/);
+      }
+
       const byAmountPages: string[] = [];
       let cursor: string | null = null;
       do {
         const params = new URLSearchParams({ range: "30", limit: "2", sort_by: "amount" });
         if (cursor) params.set("cursor", cursor);
         const page = siteOverview(database, params, now);
-        assert.equal(page.max_confirmed_amount_cents, 10000);
         assert.equal(page.total_confirmed_amount_cents, 13500);
         assert.equal(page.total_sites, 5);
         byAmountPages.push(...page.data.map(site => site.client_id));

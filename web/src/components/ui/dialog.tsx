@@ -1,11 +1,11 @@
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
 import { cn } from "cn"
-import { useOverlayViewport } from "@/hooks/use-overlay-viewport"
-import { useToastFooterRef } from "@/lib/toast-layout"
 
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
+
+const DialogHasCloseContext = React.createContext(false)
 
 function Dialog({ ...props }: DialogPrimitive.Root.Props) {
   return <DialogPrimitive.Root data-slot="dialog" {...props} />
@@ -25,13 +25,15 @@ function DialogClose({ ...props }: DialogPrimitive.Close.Props) {
 
 function DialogOverlay({
   className,
+  forceRender = true,
   ...props
 }: DialogPrimitive.Backdrop.Props) {
   return (
     <DialogPrimitive.Backdrop
       data-slot="dialog-overlay"
+      forceRender={forceRender}
       className={cn(
-        "fixed inset-0 isolate z-50 bg-black/10 supports-backdrop-filter:backdrop-blur-xs",
+        "fixed inset-0 isolate z-52 overflow-hidden overscroll-contain bg-(--overlay-scrim) transition-opacity duration-(--motion-base) ease-(--motion-ease-enter) supports-backdrop-filter:backdrop-blur-[2px] data-starting-style:opacity-0 data-ending-style:opacity-0 data-ending-style:duration-(--motion-instant) data-ending-style:ease-(--motion-ease-exit)",
         className
       )}
       {...props}
@@ -43,32 +45,25 @@ function DialogContent({
   className,
   children,
   showCloseButton = true,
-  portalProps,
-  backdropProps,
-  presentation = "dialog",
-  style,
   ...props
 }: DialogPrimitive.Popup.Props & {
   showCloseButton?: boolean
-  portalProps?: Pick<DialogPrimitive.Portal.Props, "keepMounted" | "hidden" | "inert" | "container">
-  backdropProps?: DialogPrimitive.Backdrop.Props
-  presentation?: "dialog" | "step"
 }) {
-  const viewportStyle = useOverlayViewport()
   return (
-    <DialogPortal {...portalProps}>
-      {presentation === "dialog" && <DialogOverlay {...backdropProps} />}
+    <DialogPortal>
+      <DialogOverlay />
       <DialogPrimitive.Popup
         data-slot="dialog-content"
-        data-overlay-viewport={presentation === "dialog" ? "dialog" : undefined}
+        data-overlay-viewport="dialog"
         className={cn(
-          presentation === "step" ? "relative flex min-h-0 w-full flex-1 flex-col gap-4 outline-none" : "fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10 outline-none sm:max-w-sm",
+          "fixed top-1/2 left-1/2 z-52 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] min-w-0 -translate-x-1/2 -translate-y-1/2 gap-4 overflow-x-hidden overflow-y-auto overscroll-contain rounded-xl bg-popover p-4 text-sm text-popover-foreground shadow-2xl ring-1 ring-foreground/10 outline-none transition-[opacity,translate,scale,transform] duration-(--motion-base) ease-(--motion-ease-enter) sm:max-w-sm data-starting-style:opacity-0 data-starting-style:scale-[0.965] data-starting-style:-translate-y-[calc(50%-0.5rem)] data-ending-style:opacity-0 data-ending-style:scale-[0.975] data-ending-style:duration-(--motion-instant) data-ending-style:ease-(--motion-ease-exit)",
           className
         )}
         {...props}
-        style={state => ({ ...(presentation === "dialog" ? viewportStyle : {}), ...(typeof style === "function" ? style(state) : style) })}
       >
-        {children}
+        <DialogHasCloseContext.Provider value={showCloseButton}>
+          {children}
+        </DialogHasCloseContext.Provider>
         {showCloseButton && (
           <DialogPrimitive.Close
             data-slot="dialog-close"
@@ -80,8 +75,7 @@ function DialogContent({
               />
             }
           >
-            <XIcon
-            />
+            <XIcon aria-hidden="true" />
             <span className="sr-only">关闭对话框</span>
           </DialogPrimitive.Close>
         )}
@@ -91,10 +85,11 @@ function DialogContent({
 }
 
 function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
+  const hasClose = React.useContext(DialogHasCloseContext)
   return (
     <div
       data-slot="dialog-header"
-      className={cn("flex flex-col gap-2", className)}
+      className={cn("flex flex-col gap-2", hasClose && "pr-8", className)}
       {...props}
     />
   )
@@ -104,18 +99,15 @@ function DialogFooter({
   className,
   showCloseButton = false,
   children,
-  ref,
   ...props
 }: React.ComponentProps<"div"> & {
   showCloseButton?: boolean
 }) {
-  const footerRef = useToastFooterRef(ref)
   return (
     <div
-      ref={footerRef}
       data-slot="dialog-footer"
       className={cn(
-        "-mx-4 -mb-4 flex flex-col gap-2 rounded-b-xl border-t bg-muted/50 p-4 sm:flex-row sm:justify-end",
+        "-mx-4 -mb-4 flex flex-col-reverse gap-2 rounded-b-xl border-t bg-muted/50 p-4 sm:flex-row sm:justify-end",
         className
       )}
       {...props}

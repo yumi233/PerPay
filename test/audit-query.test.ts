@@ -180,11 +180,9 @@ describe("unified audit queries", () => {
       assert.equal(detail.user_agent, null);
       assert.deepEqual(detail.changes, []);
       assert.deepEqual(detail.details, { revision: 7 });
-      assert.equal(detail.remote_address_hash, "a".repeat(64));
-      assert.equal(detail.event_hash, old.eventHash);
       assert.equal(detail.site_id, "site_legacy");
       assert.equal(queryAuditEvents(test.database, query(), now).data.length, 1);
-      assert.equal(test.connection.prepare("SELECT event_hash FROM audit_events WHERE event_id = ?").get(old.eventId)?.event_hash, old.eventHash);
+      assert.equal(test.connection.prepare("SELECT remote_address_hash FROM audit_events WHERE event_id = ?").get(old.eventId)?.remote_address_hash, "a".repeat(64));
     } finally { test.close(); }
   });
 
@@ -273,12 +271,12 @@ describe("unified audit queries", () => {
       assert.deepEqual(queryAuditEvents(test.database, query(), now).data.map(row => row.event_id), [current.eventId, core.eventId]);
       assert.throws(() => queryAuditEvent(test.database, "activity", expired.eventId, now), (error: unknown) => error instanceof AuditQueryError && error.status === 404);
       assert.equal(queryAuditEvent(test.database, "core", core.eventId, now).related_activity_available, false);
-      const capture = projectAuditCaptureState({ state: "degraded", bufferedEvents: 2, droppedEvents: 3, writeFailures: 4, lastFlushAt: now - 1, lastErrorCode: "activity_write_failed", spoolLastImportAt: null, spoolFailures: 5, spoolGapCount: 6 });
+      const capture = projectAuditCaptureState({ state: "degraded", bufferedEvents: 2, droppedEvents: 3, writeFailures: 4, lastFlushAt: now - 1, lastErrorCode: "activity_write_failed" });
       const meta = queryAuditMetadata(test.database, capture, now);
       assert.deepEqual(meta.retention, { activity_days: 30, core: "indefinite" });
       assert.deepEqual(meta.sites, [{ site_id: "deleted-shop", site_name: "已删除商店", deleted: true }]);
       assert.equal(meta.capture.dropped_events, 3);
-      assert.equal(meta.capture.spool_gap_count, 6);
+      assert.equal(meta.capture.write_failures, 4);
     } finally { test.close(); }
   });
 
@@ -332,6 +330,123 @@ describe("unified audit queries", () => {
       assert.throws(() => exportAuditEvents(test.database, { created_from: "2026-11-01", created_to: "2026-11-01" }, now), /10,000/);
       test.connection.prepare("DELETE FROM activity_events WHERE event_id = 'event-10000'").run();
       assert.equal(exportAuditEvents(test.database, { created_from: "2026-11-01", created_to: "2026-11-01" }, now).summary.row_count, 10_000);
+    } finally { test.close(); }
+  });
+
+  it("enriches core audit records with linked retained HTTP metadata and supports deduplicating linked HTTP activity rows", () => {
+    const test = auditQueryFixture();
+    try {
+      const loginActivityId = randomUUID();
+      const expiredActivityId = randomUUID();
+      const loginCore = test.core({
+        occurredAt: now,
+        action: "admin.login",
+        context: { activityId: loginActivityId, sourceAddress: "198.51.100.10", userAgent: "Mozilla/5.0 Chrome/140.0" },
+      });
+      const loginHttp = test.activity({
+        occurredAt: now,
+        activityId: loginActivityId,
+        httpMethod: "POST",
+        route: "/api/admin/v1/session/login",
+        httpStatus: 200,
+        durationMs: 17,
+        coreEventIds: [loginCore.eventId],
+      });
+      const readHttp = test.activity({
+        occurredAt: now - 1_000,
+        httpMethod: "GET",
+        route: "/api/admin/v1/orders",
+        httpStatus: 200,
+        durationMs: 6,
+      });
+      const bgTask = test.activity({
+        occurredAt: now - 2_000,
+        action: "ledger.scan",
+        sourceType: "BACKGROUND",
+        actorType: "SYSTEM",
+        durationMs: 420,
+      });
+      const expiredCore = test.core({
+        occurredAt: now - 31 * DAY,
+        action: "settings.display_updated",
+        context: { activityId: expiredActivityId, sourceAddress: "198.51.100.11", userAgent: "Mozilla/5.0 Chrome/130.0" },
+      });
+      test.activity({
+        occurredAt: now - 31 * DAY,
+        activityId: expiredActivityId,
+        httpMethod: "PUT",
+        route: "/api/admin/v1/settings/display",
+        httpStatus: 200,
+        durationMs: 22,
+        coreEventIds: [expiredCore.eventId],
+      });
+
+      // Core list and detail include linked HTTP metadata when within activity retention.
+      const corePage = queryAuditEvents(test.database, query({ source: "core" }), now);
+      const enriched = corePage.data.find(row => row.event_id === loginCore.eventId)!;
+      assert.equal(enriched.http_method, "POST");
+      assert.equal(enriched.route, "/api/admin/v1/session/login");
+      assert.equal(enriched.http_status, 200);
+      assert.equal(enriched.duration_ms, 17);
+
+      const detail = queryAuditEvent(test.database, "core", loginCore.eventId, now);
+      assert.equal(detail.http_method, "POST");
+      assert.equal(detail.route, "/api/admin/v1/session/login");
+      assert.equal(detail.http_status, 200);
+      assert.equal(detail.duration_ms, 17);
+
+      // Searching by route matches the enriched core event directly.
+      const routeSearch = queryAuditEvents(test.database, query({ source: "core", q: "/session/login" }), now);
+      assert.deepEqual(routeSearch.data.map(row => row.event_id), [loginCore.eventId]);
+
+      // Expired linked HTTP activity is never surfaced past the 30-day retention window.
+      const expiredRow = corePage.data.find(row => row.event_id === expiredCore.eventId)!;
+      assert.equal(expiredRow.http_method, null);
+      assert.equal(expiredRow.route, null);
+      assert.equal(expiredRow.http_status, null);
+      assert.equal(expiredRow.duration_ms, null);
+      assert.equal(queryAuditEvent(test.database, "core", expiredCore.eventId, now).route, null);
+
+      // deduplicate_http=true omits linked HTTP activity rows while preserving core, unlinked HTTP and background rows.
+      const deduplicated = queryAuditEvents(test.database, query({ deduplicate_http: "true" }), now);
+      assert.deepEqual(
+        deduplicated.data.map(row => row.event_id),
+        [loginCore.eventId, readHttp.eventId, bgTask.eventId, expiredCore.eventId],
+      );
+      assert.equal(deduplicated.data.some(row => row.event_id === loginHttp.eventId), false);
+
+      // deduplicate_http=true with explicit action=http.request still returns linked HTTP rows.
+      const explicitHttp = queryAuditEvents(test.database, query({ action: "http.request", deduplicate_http: "true" }), now);
+      assert.ok(explicitHttp.data.some(row => row.event_id === loginHttp.eventId));
+
+      // Without deduplicate_http, raw combined API retains both records for backwards compatibility.
+      const combined = queryAuditEvents(test.database, query(), now);
+      assert.ok(combined.data.some(row => row.event_id === loginHttp.eventId));
+
+      // Cursor binds deduplicate_http and rejects malformed values.
+      const firstPage = queryAuditEvents(test.database, query({ deduplicate_http: "true", limit: "1" }), now);
+      assert.throws(() => query({ limit: "1", cursor: firstPage.page.next_cursor! }), ListQueryError);
+      assert.throws(() => query({ deduplicate_http: "maybe" }), ListQueryError);
+
+      // CSV export includes linked HTTP columns for core rows and respects deduplicate_http.
+      const exported = exportAuditEvents(test.database, { created_from: "2026-11-01", created_to: "2026-11-01", deduplicate_http: true }, now);
+      assert.equal(exported.summary.row_count, 3);
+      assert.equal(exported.summary.filters.deduplicate_http, true);
+      assert.ok(exported.csv.includes('"/api/admin/v1/session/login"'));
+      assert.equal(exported.csv.includes(loginHttp.eventId), false);
+
+      // Under outcome=FAILURE + deduplicate_http=true: keep failed HTTP whose linked core succeeded,
+      // but deduplicate failed HTTP whose linked core also failed.
+      const partialFailActivityId = randomUUID();
+      const partialCore = test.core({ occurredAt: now + 10, action: "settings.display_updated", outcome: "SUCCESS", context: { activityId: partialFailActivityId } });
+      const partialHttp = test.activity({ occurredAt: now + 10, activityId: partialFailActivityId, outcome: "FAILURE", httpMethod: "PUT", route: "/api/admin/v1/settings/display", httpStatus: 500, coreEventIds: [partialCore.eventId] });
+      const bothFailActivityId = randomUUID();
+      const bothFailCore = test.core({ occurredAt: now + 20, action: "admin.login", outcome: "FAILURE", context: { activityId: bothFailActivityId } });
+      const bothFailHttp = test.activity({ occurredAt: now + 20, activityId: bothFailActivityId, outcome: "FAILURE", httpMethod: "POST", route: "/api/admin/v1/session/login", httpStatus: 401, coreEventIds: [bothFailCore.eventId] });
+      const failures = queryAuditEvents(test.database, query({ outcome: "FAILURE", deduplicate_http: "true" }), now + 20);
+      assert.equal(failures.data.some(row => row.event_id === partialHttp.eventId), true);
+      assert.equal(failures.data.some(row => row.event_id === bothFailCore.eventId), true);
+      assert.equal(failures.data.some(row => row.event_id === bothFailHttp.eventId), false);
     } finally { test.close(); }
   });
 

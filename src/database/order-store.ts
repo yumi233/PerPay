@@ -1,6 +1,9 @@
-import { siteClientIdSchema } from "../sites/model.ts";
+import {
+  buildSiteInClause,
+  normalizeSiteClientIds,
+} from "../sites/model.ts";
 import { assertSiteOrder } from "../sites/admin-scope.ts";
-import { archiveIdentityDigest } from "../archive/keys.ts";
+import { findArchivedOrderForRequest } from "./archived-keys.ts";
 import { insertEpayOrder, readEpayOrder } from "../epay/store.ts";
 import type { EpayOrderCreation } from "../epay/order.ts";
 import { assertSiteCanCreate, readSite, SiteError } from "../sites/store.ts";
@@ -233,17 +236,51 @@ export class OrderStore {
   }
 
   syncCollectionProfile(input: SyncCollectionProfileInput): SyncCollectionProfileResult {
+    const providerAccountKey = input.providerAccountKey ?? "primary";
+    const expected = fingerprintCollectionCodeProfile(input.codePayload, providerAccountKey);
+    if (
+      input.payloadFingerprint !== expected.payloadFingerprint ||
+      input.profileFingerprint !== expected.profileFingerprint
+    ) {
+      throw new Error("collection profile input fingerprints are invalid");
+    }
+    const existingReadOnly = this.#database.read((connection) => {
+      const now = this.#peekLogicalNow(connection);
+      const active = readActiveCollectionProfile(connection);
+      if (active?.profileFingerprint === input.profileFingerprint) {
+        return {
+          profile: active,
+          changed: false,
+          created: false,
+          previousProfileId: active.profileId,
+          activatedAt: now,
+        } satisfies SyncCollectionProfileResult;
+      }
+      if (input.activate === false) {
+        const profile = readCollectionProfileByFingerprint(connection, input.profileFingerprint);
+        if (profile) {
+          if (profile.providerAccountKey !== providerAccountKey) {
+            throw new Error("collection profile belongs to another provider account generation");
+          }
+          if (input.alipayAccountId !== undefined && profile.alipayAccountId !== input.alipayAccountId) {
+            throw new Error("collection profile belongs to another Alipay account");
+          }
+          return {
+            profile,
+            changed: false,
+            created: false,
+            previousProfileId: null,
+            activatedAt: now,
+          } satisfies SyncCollectionProfileResult;
+        }
+      }
+      return null;
+    });
+    if (existingReadOnly) return existingReadOnly;
+
     return this.#database.write((connection) => {
       const now = this.#logicalNow(connection);
-      const providerAccountKey = input.providerAccountKey ?? "primary";
       const accountColumn = hasAccountColumn(connection);
-      const expected = fingerprintCollectionCodeProfile(input.codePayload, providerAccountKey);
-      if (
-        input.payloadFingerprint !== expected.payloadFingerprint ||
-        input.profileFingerprint !== expected.profileFingerprint
-      ) {
-        throw new Error("collection profile input fingerprints are invalid");
-      }
       const active = readActiveCollectionProfile(connection);
       if (active?.profileFingerprint === input.profileFingerprint) {
         return {
@@ -468,8 +505,20 @@ export class OrderStore {
         return { kind: "existing", aggregate: withCheckoutToken(connection, migratedReplay) };
       }
 
-      const archived = readArchivedOrderForRequest(connection, input);
-      if (archived) return { kind: "archived_order", orderId: archived.order_id, archiveId: archived.archive_id };
+      const archivedOrder = findArchivedOrderForRequest(
+        connection,
+        input.apiClientId,
+        input.idempotencyKeyDigest,
+        input.request.merchant_order_no,
+        input.request.idempotency_key,
+      );
+      if (archivedOrder) {
+        return {
+          kind: "archived_order",
+          orderId: archivedOrder.orderId,
+          archiveId: archivedOrder.archiveId,
+        };
+      }
 
       if (input.siteRevision !== undefined) {
         const site = readSite(connection, input.apiClientId);
@@ -675,6 +724,16 @@ export class OrderStore {
   }
 
   orderById(apiClientId: string, orderId: string): StoredOrderAggregate | undefined {
+    const fast = this.#database.read((connection) => {
+      const now = this.#peekLogicalNow(connection);
+      const aggregate = readAggregateById(connection, apiClientId, orderId);
+      if (!aggregate) return { kind: "done", value: undefined } as const;
+      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
+        return { kind: "expire" } as const;
+      }
+      return { kind: "done", value: withCheckoutToken(connection, aggregate) } as const;
+    });
+    if (fast.kind === "done") return fast.value;
     return this.#database.write((connection) => {
       const now = this.#logicalNow(connection);
       expireOrderByIdIfDue(connection, apiClientId, orderId, now);
@@ -687,6 +746,16 @@ export class OrderStore {
     apiClientId: string,
     merchantOrderNo: string,
   ): StoredOrderAggregate | undefined {
+    const fast = this.#database.read((connection) => {
+      const now = this.#peekLogicalNow(connection);
+      const aggregate = readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo);
+      if (!aggregate) return { kind: "done", value: undefined } as const;
+      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
+        return { kind: "expire" } as const;
+      }
+      return { kind: "done", value: withCheckoutToken(connection, aggregate) } as const;
+    });
+    if (fast.kind === "done") return fast.value;
     return this.#database.write((connection) => {
       const now = this.#logicalNow(connection);
       const current = readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo);
@@ -704,45 +773,72 @@ export class OrderStore {
     requestedQuery?: ListQuery<OrderSort>,
   ): StoredAdminOrderPage {
     validateAdminOrderPageInput(filters, cursor, limit);
-    if (filters.apiClientId !== undefined) siteClientIdSchema.parse(filters.apiClientId);
+    const clientIds = normalizeSiteClientIds(filters.apiClientId, filters.apiClientIds);
     const query = normalizeListQuery(requestedQuery, ORDER_SORT_FIELDS, "created_at", "desc");
+    const fast = this.#database.read((connection) => {
+      const now = this.#peekLogicalNow(connection);
+      const overdue = connection
+        .prepare("SELECT 1 FROM payment_orders WHERE checkout_status = 'OPEN' AND expires_at <= ? LIMIT 1")
+        .get(now);
+      if (overdue) return null;
+      return this.#queryAdminOrderPage(connection, filters, clientIds, cursor, limit, query, now, false);
+    });
+    if (fast !== null) return fast;
     return this.#database.write((connection) => {
       const now = this.#logicalNow(connection);
       expireDueOrders(connection, now, EXPIRY_SWEEP_LIMIT);
-      if (filters.apiClientId !== undefined || filters.alipayAccountId !== undefined || !isDefaultQuery(query, "created_at", "desc")) {
-        const search = listSearch(["orders.order_id", "orders.merchant_order_no", "orders.product_name"], query.q);
-        const seek = listKeyset("orders." + query.sortBy, ["orders.order_id"], query.sortOrder, cursor?.position, query.sortBy === "received_amount_cents");
-        const dates = listCreatedDates("orders.created_at", query.createdFrom, query.createdTo);
-        const where = [search.where, seek.where, dates.where].filter(Boolean);
-        const parameters: Array<string | number> = [...search.parameters, ...seek.parameters, ...dates.parameters];
-        if (filters.apiClientId !== undefined) { where.push("orders.api_client_id = ?"); parameters.push(filters.apiClientId); }
-        if (filters.alipayAccountId !== undefined) { where.push("orders.alipay_account_id = ?"); parameters.push(filters.alipayAccountId); }
-        if (filters.paymentStatus !== null) { where.push("orders.payment_status = ?"); parameters.push(filters.paymentStatus); }
-        if (filters.checkoutStatus === "EXPIRED") {
-          where.push("(orders.checkout_status = 'EXPIRED' OR (orders.checkout_status = 'OPEN' AND orders.expires_at <= ?))"); parameters.push(now);
-        } else if (filters.checkoutStatus === "OPEN") {
-          where.push("orders.checkout_status = 'OPEN' AND orders.expires_at > ?"); parameters.push(now);
-        } else if (filters.checkoutStatus === "CLOSED") where.push("orders.checkout_status = 'CLOSED'");
-        const statement = connection.prepare(
-          `${aggregateSelect(connection)} ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY ${seek.orderBy} LIMIT ?`
-        );
-        const readRows = () => statement.all(...parameters, limit + 1) as unknown as AggregateRow[];
-        let rows = readRows();
+      return this.#queryAdminOrderPage(connection, filters, clientIds, cursor, limit, query, now, true);
+    });
+  }
+
+  #queryAdminOrderPage(
+    connection: DatabaseSync,
+    filters: AdminOrderFilters,
+    clientIds: readonly string[],
+    cursor: AdminOrderCursor | null,
+    limit: number,
+    query: ReturnType<typeof normalizeListQuery<OrderSort>>,
+    now: number,
+    canExpire: boolean,
+  ): StoredAdminOrderPage {
+    if (clientIds.length > 0 || filters.alipayAccountId !== undefined || !isDefaultQuery(query, "created_at", "desc")) {
+      const search = listSearch(["orders.order_id", "orders.merchant_order_no", "orders.product_name"], query.q);
+      const seek = listKeyset("orders." + query.sortBy, ["orders.order_id"], query.sortOrder, cursor?.position, query.sortBy === "received_amount_cents");
+      const dates = listCreatedDates("orders.created_at", query.createdFrom, query.createdTo);
+      const where = [search.where, seek.where, dates.where].filter(Boolean);
+      const parameters: Array<string | number> = [...search.parameters, ...seek.parameters, ...dates.parameters];
+      const siteFilter = buildSiteInClause("orders.api_client_id", clientIds);
+      if (siteFilter) { where.push(siteFilter.where); parameters.push(...siteFilter.parameters); }
+      if (filters.alipayAccountId !== undefined) { where.push("orders.alipay_account_id = ?"); parameters.push(filters.alipayAccountId); }
+      if (filters.paymentStatus !== null) { where.push("orders.payment_status = ?"); parameters.push(filters.paymentStatus); }
+      if (filters.checkoutStatus === "EXPIRED") {
+        where.push("(orders.checkout_status = 'EXPIRED' OR (orders.checkout_status = 'OPEN' AND orders.expires_at <= ?))"); parameters.push(now);
+      } else if (filters.checkoutStatus === "OPEN") {
+        where.push("orders.checkout_status = 'OPEN' AND orders.expires_at > ?"); parameters.push(now);
+      } else if (filters.checkoutStatus === "CLOSED") where.push("orders.checkout_status = 'CLOSED'");
+      const statement = connection.prepare(
+        `${aggregateSelect(connection)} ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY ${seek.orderBy} LIMIT ?`
+      );
+      const readRows = () => statement.all(...parameters, limit + 1) as unknown as AggregateRow[];
+      let rows = readRows();
+      if (canExpire) {
         let expired = false;
         for (const row of rows) if (row.checkout_status === "OPEN" && toSafeInteger(row.expires_at, "order expiry") <= now) {
           expireOrder(connection, row.order_id, now); expired = true;
         }
         if (expired) rows = readRows();
-        return buildStoredAdminOrderPage(rows, limit, query);
       }
-      if (filters.checkoutStatus === "EXPIRED") {
-        let rows = readExpiredAdminOrderRows(
-          connection,
-          filters.paymentStatus,
-          cursor,
-          now,
-          limit + 1,
-        );
+      return buildStoredAdminOrderPage(rows, limit, query);
+    }
+    if (filters.checkoutStatus === "EXPIRED") {
+      let rows = readExpiredAdminOrderRows(
+        connection,
+        filters.paymentStatus,
+        cursor,
+        now,
+        limit + 1,
+      );
+      if (canExpire) {
         let expiredSelectedOrder = false;
         for (const row of rows) {
           if (
@@ -762,36 +858,38 @@ export class OrderStore {
             limit + 1,
           );
         }
-        return buildStoredAdminOrderPage(rows, limit);
       }
+      return buildStoredAdminOrderPage(rows, limit);
+    }
 
-      const where: string[] = [];
-      const parameters: Array<string | number> = [];
-      if (filters.checkoutStatus !== null) {
-        if (filters.checkoutStatus === "OPEN") {
-          where.push("orders.checkout_status = 'OPEN' AND orders.expires_at > ?");
-          parameters.push(now);
-        } else {
-          where.push("orders.checkout_status = 'CLOSED'");
-        }
+    const where: string[] = [];
+    const parameters: Array<string | number> = [];
+    if (filters.checkoutStatus !== null) {
+      if (filters.checkoutStatus === "OPEN") {
+        where.push("orders.checkout_status = 'OPEN' AND orders.expires_at > ?");
+        parameters.push(now);
+      } else {
+        where.push("orders.checkout_status = 'CLOSED'");
       }
-      if (filters.paymentStatus !== null) {
-        where.push("orders.payment_status = ?");
-        parameters.push(filters.paymentStatus);
-      }
-      if (cursor !== null) {
-        where.push("(orders.created_at, orders.order_id) < (?, ?)");
-        parameters.push(cursor.createdAt, cursor.orderId);
-      }
-      const statement = connection.prepare(
-        `${aggregateSelect(connection)}
-         ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
-         ORDER BY orders.created_at DESC, orders.order_id DESC
-         LIMIT ?`,
-      );
-      const readRows = () =>
-        statement.all(...parameters, limit + 1) as unknown as AggregateRow[];
-      let rows = readRows();
+    }
+    if (filters.paymentStatus !== null) {
+      where.push("orders.payment_status = ?");
+      parameters.push(filters.paymentStatus);
+    }
+    if (cursor !== null) {
+      where.push("(orders.created_at, orders.order_id) < (?, ?)");
+      parameters.push(cursor.createdAt, cursor.orderId);
+    }
+    const statement = connection.prepare(
+      `${aggregateSelect(connection)}
+       ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
+       ORDER BY orders.created_at DESC, orders.order_id DESC
+       LIMIT ?`,
+    );
+    const readRows = () =>
+      statement.all(...parameters, limit + 1) as unknown as AggregateRow[];
+    let rows = readRows();
+    if (canExpire) {
       let expiredSelectedOrder = false;
       for (const row of rows) {
         if (
@@ -803,8 +901,8 @@ export class OrderStore {
         }
       }
       if (expiredSelectedOrder) rows = readRows();
-      return buildStoredAdminOrderPage(rows, limit);
-    });
+    }
+    return buildStoredAdminOrderPage(rows, limit);
   }
 
   adminCheckoutToken(orderId: string): string | undefined {
@@ -815,6 +913,22 @@ export class OrderStore {
   }
 
   adminOrderById(orderId: string): StoredAdminOrderDetail | undefined {
+    const fast = this.#database.read((connection) => {
+      const now = this.#peekLogicalNow(connection);
+      const aggregate = readAggregateByAdminId(connection, orderId);
+      if (!aggregate) return { kind: "done", value: undefined } as const;
+      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
+        return { kind: "expire" } as const;
+      }
+      return {
+        kind: "done",
+        value: {
+          ...mapStoredAdminOrder(aggregate),
+          events: readAdminOrderEvents(connection, orderId),
+        },
+      } as const;
+    });
+    if (fast.kind === "done") return fast.value;
     return this.#database.write((connection) => {
       const now = this.#logicalNow(connection);
       let aggregate = readAggregateByAdminId(connection, orderId);
@@ -833,6 +947,22 @@ export class OrderStore {
     apiClientId: string,
     merchantOrderNo: string,
   ): StoredAdminOrderDetail | undefined {
+    const fast = this.#database.read((connection) => {
+      const now = this.#peekLogicalNow(connection);
+      const aggregate = readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo);
+      if (!aggregate) return { kind: "done", value: undefined } as const;
+      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
+        return { kind: "expire" } as const;
+      }
+      return {
+        kind: "done",
+        value: {
+          ...mapStoredAdminOrder(aggregate),
+          events: readAdminOrderEvents(connection, aggregate.order.orderId),
+        },
+      } as const;
+    });
+    if (fast.kind === "done") return fast.value;
     return this.#database.write((connection) => {
       const now = this.#logicalNow(connection);
       let aggregate = readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo);
@@ -853,32 +983,35 @@ export class OrderStore {
       let aggregate = readAggregateById(connection, apiClientId, orderId);
       if (!aggregate) return undefined;
 
-      if (aggregate.order.checkoutStatus === "OPEN") {
-        if (aggregate.order.expiresAt <= now) {
-          expireOrder(connection, aggregate.order.orderId, now);
-        } else {
-          const result = connection
-            .prepare(
-              `UPDATE payment_orders
-                  SET checkout_status = 'CLOSED',
-                      closed_at = ?,
-                      updated_at = ?,
-                      version = version + 1
-                WHERE order_id = ?
-                  AND api_client_id = ?
-                  AND checkout_status = 'OPEN'
-                  AND expires_at > ?`,
-            )
-            .run(now, now, orderId, apiClientId, now);
-          assertChangedOnce(result.changes, "checkout close");
-          insertOrderEvent(connection, {
-            orderId,
-            sequence: aggregate.order.version + 1,
-            type: "CHECKOUT_CLOSED",
-            occurredAt: now,
-            details: { reason: "api_request" },
-          });
-        }
+      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
+        expireOrder(connection, aggregate.order.orderId, now);
+        aggregate = readAggregateById(connection, apiClientId, orderId);
+        if (!aggregate) throw new Error("expired order aggregate cannot be read");
+      }
+
+      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.paymentStatus === "UNPAID") {
+        const result = connection
+          .prepare(
+            `UPDATE payment_orders
+                SET checkout_status = 'CLOSED',
+                    closed_at = ?,
+                    updated_at = ?,
+                    version = version + 1
+              WHERE order_id = ?
+                AND api_client_id = ?
+                AND checkout_status = 'OPEN'
+                AND payment_status = 'UNPAID'
+                AND expires_at > ?`,
+          )
+          .run(now, now, orderId, apiClientId, now);
+        assertChangedOnce(result.changes, "checkout close");
+        insertOrderEvent(connection, {
+          orderId,
+          sequence: aggregate.order.version + 1,
+          type: "CHECKOUT_CLOSED",
+          occurredAt: now,
+          details: { reason: "api_request" },
+        });
         aggregate = readAggregateById(connection, apiClientId, orderId);
         if (!aggregate) throw new Error("closed order aggregate cannot be read");
       }
@@ -1049,6 +1182,13 @@ export class OrderStore {
     });
   }
 
+  #peekLogicalNow(connection: DatabaseSync): number {
+    const logicalNow = readOrderClock(connection);
+    const physicalNow = this.#readPhysicalTime(connection);
+    assertOrderClockIsUsable(logicalNow, physicalNow);
+    return Math.max(logicalNow, physicalNow);
+  }
+
   #logicalNow(connection: DatabaseSync): number {
     const physicalNow = this.#readPhysicalTime(connection);
     assertOrderClockIsUsable(readOrderClock(connection), physicalNow);
@@ -1145,16 +1285,7 @@ function allocateAmountSlot(
     } | undefined;
     // Ascending offsets select the smallest available amount, whether new or reused.
     if (!latest) {
-      const archived = hasHistoryArchiveSchema(connection) ? connection.prepare(`SELECT generation, available_at FROM archived_amount_slot_anchors
-        WHERE alipay_account_id = ? AND payable_amount_cents = ?`).get(alipayAccountId, payableAmountCents) as
-          {generation: number | bigint; available_at: number | bigint} | undefined : undefined;
-      if (archived && Number(archived.available_at) > now) {
-        earliestAvailableAt = minimumDefined(earliestAvailableAt, Number(archived.available_at));
-        continue;
-      }
-      const generation = archived ? toSafeInteger(archived.generation, "archived amount slot generation") + 1 : 1;
-      if (!Number.isSafeInteger(generation)) throw new Error("amount slot generation is outside the safe integer range");
-      return { kind: "allocated", payableAmountCents, generation };
+      return { kind: "allocated", payableAmountCents, generation: 1 };
     }
     if (latest.released_at === null) {
       throw new Error("active amount slot is detached from its open order");
@@ -1314,7 +1445,10 @@ function insertOrderEvent(
       remoteAddressHash: input.audit?.remoteAddressHash,
       action: input.type === "CREATED" ? "orders.created" : input.type === "CHECKOUT_CLOSED" ? "orders.checkout_closed" : "orders.checkout_expired",
       outcome: "SUCCESS", subjectType: "order", subjectId: input.orderId,
-      context: auditSiteContext(connection, String(order.api_client_id)),
+      context: {
+        ...auditSiteContext(connection, String(order.api_client_id)),
+        ...(automatic ? { sourceAddress: null, userAgent: null } : {}),
+      },
       details: {
         order_id: input.orderId,
         order_version: input.sequence,
@@ -1629,28 +1763,6 @@ function readAggregateByIdempotencyDigest(
     )
     .get(apiClientId, digest) as AggregateRow | undefined;
   return row ? mapAggregate(row) : undefined;
-}
-
-function readArchivedOrderForRequest(connection: DatabaseSync, input: CreateStoredOrderInput): { order_id: string; archive_id: string } | undefined {
-  if (!hasHistoryArchiveSchema(connection)) return undefined;
-  const direct = connection.prepare(`SELECT order_id, archive_id FROM archived_order_keys
-    WHERE api_client_id = ? AND (idempotency_key_digest = ? OR merchant_order_digest = ?) LIMIT 1`)
-    .get(input.apiClientId, input.idempotencyKeyDigest, archiveIdentityDigest(input.request.merchant_order_no)) as
-      {order_id: string; archive_id: string} | undefined;
-  if (direct) return direct;
-  const namespaces = connection.prepare("SELECT namespace_id FROM api_client_idempotency_namespaces WHERE client_id = ?")
-    .all(input.apiClientId) as {namespace_id: string}[];
-  const lookup = connection.prepare("SELECT order_id, archive_id FROM archived_order_keys WHERE api_client_id = ? AND idempotency_key_digest = ?");
-  for (const namespace of namespaces) {
-    const row = lookup.get(input.apiClientId, digestIdempotencyKey(namespace.namespace_id, input.request.idempotency_key)) as
-      {order_id: string; archive_id: string} | undefined;
-    if (row) return row;
-  }
-  return undefined;
-}
-
-function hasHistoryArchiveSchema(connection: DatabaseSync): boolean {
-  return connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'archived_order_keys'").get() !== undefined;
 }
 
 function readAggregateByLegacyIdempotencyKey(

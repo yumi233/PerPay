@@ -9,7 +9,6 @@ import {
 } from "../infrastructure/alipay/index.ts";
 import {
   LEDGER_CURSOR_DEFAULT_OVERLAP_MILLISECONDS,
-  LedgerPageReconfirmationRequiredError,
   parseOccurredAt,
   rewindProviderWindowStart,
   type IngestRun,
@@ -76,6 +75,8 @@ export interface LedgerScanResult {
   readonly retryable: boolean;
   /** A normal scan covered this run's starting safe tail, even if compensation remains. */
   readonly normalCompleted: boolean;
+  /** Inclusive end of the most recent fully read normal statement window. */
+  readonly normalWindowEnd?: number;
   /** Returned without contacting the provider because a durable cooldown remains active. */
   readonly cooldownActive: boolean;
 }
@@ -327,8 +328,10 @@ export class LedgerIngestService {
 
         details += page.details.length;
         for (const result of recorded.normalized) {
-          if (result.kind === "created") createdEntries += 1;
-          else if (result.kind === "duplicate" || result.kind === "archived_duplicate") duplicateEntries += 1;
+          if (result.kind === "created") {
+            createdEntries += 1;
+            if (result.conflict) conflicts += 1;
+          } else if (result.kind === "duplicate" || result.kind === "archived_duplicate") duplicateEntries += 1;
           else if (result.kind === "isolated") isolatedDetails += 1;
           else conflicts += 1;
         }
@@ -368,6 +371,7 @@ export class LedgerIngestService {
             retryAfterSeconds: null,
             retryable: false,
             normalCompleted: run.scanKind === "NORMAL" && !normalPending,
+            ...(normalCursorAfter?.complete ? { normalWindowEnd: parseShanghai(normalCursorAfter.windowEnd) } : {}),
             cooldownActive: false,
           };
         }
@@ -394,17 +398,6 @@ export class LedgerIngestService {
         cooldownActive: false,
       };
     } catch (error) {
-      if (error instanceof LedgerPageReconfirmationRequiredError) {
-        return {
-          status: "FAILED", reason, ingestRunId: run.ingestRunId, pages, details,
-          createdEntries, duplicateEntries, isolatedDetails, conflicts,
-          errorCode: error.code,
-          retryAfterSeconds: retryAfterSeconds(
-            this.#store.getIngestScheduleState(this.#providerAccountKey), safeNow(this.#clock()),
-          ),
-          retryable: true, normalCompleted: false, cooldownActive: false,
-        };
-      }
       const aborted = signal.aborted;
       const providerError = error instanceof AlipayProviderError ? error : null;
       const code = aborted ? "scan_aborted" : providerError?.code ?? errorCode(error);
@@ -595,7 +588,8 @@ function chooseWindow(
       startMilliseconds = Math.min(startMilliseconds, rewound);
     }
   }
-  const start = formatShanghai(Math.max(0, startMilliseconds));
+  // Neither overlap nor a cursor rewind may import a previous binding's history.
+  const start = formatShanghai(Math.max(initialWindowStartMilliseconds ?? 0, startMilliseconds));
   const normalAvailable = start < boundedEnd;
 
   if (compensationCursor && !compensationCursor.complete) {

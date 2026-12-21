@@ -1,6 +1,4 @@
 import type { AdminOrderDetail, AlipayAccount, ReconciliationLedgerEntry, RuntimeSettings } from "../src/api/client";
-import { createElement, type ReactNode } from "react";
-import { MaintenanceContext, useMaintenanceMonitor } from "../src/hooks/use-maintenance";
 
 export const alipayAccount: AlipayAccount = {
   id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: 1, name: "默认收款账号", enabled: true,
@@ -12,21 +10,13 @@ export const alipayAccount: AlipayAccount = {
 
 export const orderId = "11111111-1111-4111-8111-111111111111";
 export const ledgerId = "22222222-2222-4222-8222-222222222222";
-const emptySecret = { configured: false, version: null, fingerprint: null, masked: null, updatedAt: null };
-
 export const settings: RuntimeSettings = {
-  site_mode: true,
   collection_policy: { revision: 3, timeout_milliseconds: 8000, scan_interval_seconds: 60, active_scan_interval_seconds: 8, minimum_scan_interval_seconds: 8, safety_lag_seconds: 10, maximum_success_age_seconds: 300 },
   admin_access: { enabled: false, cidrs: [] },
   revision: 3, payment_revision: 1, updated_at: "2026-09-06T00:00:00.000Z",
-  completion: { complete: false, application_key: false, collection: true, provider: false, api: false, notifications: false, next_step: "GENERATE_APPLICATION_KEY" },
-  collection: { code_payload: "https://qr.alipay.com/test-fixture", order_ttl_seconds: 300, amount_offset_maximum_cents: 99, amount_reuse_cooldown_seconds: 600 },
-  provider: null, application_public_key: null, application_key_fingerprint: null, pending_application_key: null, provider_generations: [],
-  notifications: { enabled: false, allowed_origin: null, timeout_milliseconds: 5000, maximum_attempts: 5, retry_base_seconds: 10, retry_maximum_seconds: 600 },
   advanced: { checkout_key_rotation_days: 90, checkout_terminal_observation_seconds: 86400 },
   backup: { interval_seconds: 86400, keep_count: 7 },
-  display: { checkout_show_product_name: true, dashboard_chart_type: "AREA" },
-  secrets: { api_secret: emptySecret, provider_private_key: emptySecret, provider_public_key: emptySecret, webhook_secret: emptySecret },
+  display: { system_name: "PerPay", checkout_not_found_detail: null, dashboard_chart_type: "AREA" },
 };
 
 export const order: AdminOrderDetail = {
@@ -34,7 +24,7 @@ export const order: AdminOrderDetail = {
   payable_amount_cents: 101, received_amount_cents: null, currency: "CNY", product_name: "测试商品", note: null,
   checkout: { status: "OPEN", expires_at: "2026-09-06T01:00:00.000Z", closed_at: null },
   payment: { status: "UNPAID", basis: "NONE", received_amount_cents: null }, refund: { status: "NONE" },
-  eligible_from: "2026-09-06T00:00:00.000Z", notification: { notify_url: null },
+  eligible_from: "2026-09-06T00:00:00.000Z", notification: { notify_url: null }, latest_notification: null,
   events: [], reconciliation: { matches: [], exceptions: [] },
   refund_mark: { marked: false, version: 0, note: null, updated_at: null, updated_by: null }, refund_mark_history: [],
   created_at: "2026-09-06T00:00:00.000Z", updated_at: "2026-09-06T00:00:00.000Z", version: 1,
@@ -64,10 +54,6 @@ export function withIdleMaintenance(fetcher: (request: Request) => Response | Pr
     request.method === "GET" && new URL(request.url).pathname === "/api/admin/v1/maintenance/jobs"
       ? Promise.resolve(json({ data: { active: null, latest: null } }))
       : Promise.resolve(fetcher(request));
-}
-
-export function MaintenanceFixture({ children }: { children: ReactNode }) {
-  return createElement(MaintenanceContext, { value: useMaintenanceMonitor() }, children);
 }
 
 export function apiError(code: string, message: string, status = 409): Response {

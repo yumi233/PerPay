@@ -2,7 +2,13 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants, createReadStream } from "node:fs";
 import { lstat, open, opendir, type FileHandle } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
-import { LOCAL_BACKUP_NAME_PATTERN, RESTORE_SAFETY_BACKUP_SUFFIX } from "./repository.ts";
+import { isFileSystemError } from "../infrastructure/storage/fs.ts";
+import { describeSnapshot } from "./metadata.ts";
+import {
+  LOCAL_BACKUP_NAME_PATTERN,
+  RESTORE_SAFETY_BACKUP_SUFFIX,
+  parseBackupFilenameTimestamp,
+} from "./repository.ts";
 
 const MAXIMUM_BACKUP_FILES = 4_096;
 const MAXIMUM_DIRECTORY_ENTRIES = 16_384;
@@ -34,6 +40,8 @@ export interface OpenedBackupDownload {
 }
 
 export interface BackupCatalogItem {
+  readonly schema_version: number | null;
+  readonly restore_status: ReturnType<typeof describeSnapshot>["restore_status"];
   readonly name: string;
   readonly created_at: string;
   readonly size_bytes: number | null;
@@ -53,16 +61,17 @@ interface DirectoryIdentity {
 interface FileFingerprint {
   readonly identity: string;
   readonly sha256: string;
+  readonly metadata: ReturnType<typeof describeSnapshot>;
 }
 
 /** Hash each published file once; changed files are checked again on the next read. */
-export function createBackupCatalogProvider(backupDirectory: string): () => Promise<BackupCatalog> {
+export function createBackupCatalogProvider(backupDirectory: string, instanceId?: string): () => Promise<BackupCatalog> {
   const directory = resolve(backupDirectory);
   const fingerprints = new Map<string, FileFingerprint>();
   let inFlight: Promise<BackupCatalog> | null = null;
   return () => {
     if (inFlight !== null) return inFlight;
-    const pending: Promise<BackupCatalog> = readCatalog(directory, fingerprints).finally(() => {
+    const pending: Promise<BackupCatalog> = readCatalog(directory, fingerprints, instanceId).finally(() => {
       if (inFlight === pending) inFlight = null;
     });
     inFlight = pending;
@@ -70,7 +79,7 @@ export function createBackupCatalogProvider(backupDirectory: string): () => Prom
   };
 }
 
-async function readCatalog(directory: string, fingerprints: Map<string, FileFingerprint>): Promise<BackupCatalog> {
+async function readCatalog(directory: string, fingerprints: Map<string, FileFingerprint>, instanceId?: string): Promise<BackupCatalog> {
   let identity: DirectoryIdentity;
   try {
     identity = await inspectDirectory(directory);
@@ -91,7 +100,7 @@ async function readCatalog(directory: string, fingerprints: Map<string, FileFing
       if (match?.[1] === undefined || names.has(entry.name)) continue;
       names.add(entry.name);
       if (names.size > MAXIMUM_BACKUP_FILES) throw new Error("too many backup files");
-      const createdAt = filenameTimestamp(match[1]);
+      const createdAt = parseBackupFilenameTimestamp(match[1]);
       if (createdAt === null) continue;
       const path = resolve(directory, entry.name);
       if (basename(entry.name) !== entry.name || dirname(path) !== directory) {
@@ -108,7 +117,10 @@ async function readCatalog(directory: string, fingerprints: Map<string, FileFing
           const identity = fileIdentity(stat);
           const cached = fingerprints.get(entry.name);
           sha256 = await hasSqliteSidecars(path) ? null : cached?.identity === identity ? cached.sha256 : await hashBackup(path, identity);
-          if (sha256 !== null) fingerprints.set(entry.name, { identity, sha256 });
+          if (sha256 !== null) fingerprints.set(entry.name, {
+            identity, sha256,
+            metadata: cached?.identity === identity ? cached.metadata : describeSnapshot(path, instanceId),
+          });
           else fingerprints.delete(entry.name);
           try {
             const marker = await lstat(`${path}${RESTORE_SAFETY_BACKUP_SUFFIX}`);
@@ -123,7 +135,8 @@ async function readCatalog(directory: string, fingerprints: Map<string, FileFing
         // Retention can remove a published file between enumeration and lstat.
         if (isFileSystemError(error, "ENOENT")) continue;
       }
-      items.push(Object.freeze({ name: entry.name, created_at: createdAt, size_bytes: size, sha256, safety_backup: safetyBackup }));
+      const metadata = fingerprints.get(entry.name)?.metadata ?? { schema_version: null, restore_status: "unreadable" as const };
+      items.push(Object.freeze({ name: entry.name, created_at: createdAt, size_bytes: size, sha256, safety_backup: safetyBackup, ...metadata }));
     }
   } finally {
     // Iteration closes the handle; an error before iteration must also close it.
@@ -138,7 +151,7 @@ async function readCatalog(directory: string, fingerprints: Map<string, FileFing
   return Object.freeze({ items: Object.freeze(items) });
 }
 
-function fileIdentity(stat: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }): string {
+export function fileIdentity(stat: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
@@ -171,21 +184,13 @@ async function assertDirectoryIdentity(directory: string, expected: DirectoryIde
   }
 }
 
-function filenameTimestamp(value: string): string | null {
-  const iso = value.replace(/T(\d{2})-(\d{2})-(\d{2})\.(\d{3})Z$/u, "T$1:$2:$3.$4Z");
-  const timestamp = Date.parse(iso);
-  if (!Number.isSafeInteger(timestamp) || timestamp < 0) return null;
-  const canonical = new Date(timestamp).toISOString();
-  return canonical.replaceAll(":", "-") === value ? canonical : null;
-}
-
 export async function openBackupDownload(
   backupDirectory: string,
   name: string,
   expectedSha256?: string,
 ): Promise<OpenedBackupDownload> {
   const match = LOCAL_BACKUP_NAME_PATTERN.exec(name);
-  if (match?.[1] === undefined || filenameTimestamp(match[1]) === null || basename(name) !== name) {
+  if (match?.[1] === undefined || parseBackupFilenameTimestamp(match[1]) === null || basename(name) !== name) {
     throw new BackupDownloadError(404, "backup_not_found", "备份文件不存在。");
   }
   const directory = resolve(backupDirectory);
@@ -303,8 +308,4 @@ async function hashFileHandle(handle: FileHandle): Promise<string> {
     position += bytesRead;
   }
   return hash.digest("hex");
-}
-
-function isFileSystemError(error: unknown, code: string): boolean {
-  return error instanceof Error && "code" in error && error.code === code;
 }

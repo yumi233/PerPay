@@ -12,6 +12,7 @@ import { RuntimeController } from "../src/runtime/controller.ts";
 import { LedgerStore } from "../src/ledger/store.ts";
 import { ReconciliationStore } from "../src/reconciliation/store.ts";
 import { WebhookStore } from "../src/notifications/store.ts";
+import { IdentityService } from "../src/identity/service.ts";
 import { createLocalBackup, restoreLocalBackup } from "../src/backup/repository.ts";
 import { SiteError } from "../src/sites/store.ts";
 import { keyAudit, keyMaster, privatePem, platformPem, nextPlatformPem } from "./application-key-fixture.ts";
@@ -24,7 +25,7 @@ function services(database: AppDatabase) {
     settings.siteStore()!, undefined, { accounts: () => store.snapshots() });
   const runtime = new RuntimeController({ database, orders,
     ledger: new LedgerStore(database), reconciliation: new ReconciliationStore(database),
-    webhooks: new WebhookStore(database), sites: settings.siteStore(), accounts: () => store.snapshots() });
+    webhooks: new WebhookStore(database), sites: settings.siteStore()!, accounts: () => store.snapshots() });
   const accounts = new AlipayAccountService({ store,
     onMutationStarted: id => runtime.beginAccountTransition(id),
     onApplied: id => runtime.applyAccounts(id),
@@ -138,6 +139,7 @@ it("clears deleted-account secrets, retains key history and historical site assi
     assert.throws(() => sites.create({ operation_id: randomUUID(), configuration: defaultsOnly }, keyAudit()),
       error => error instanceof SiteError && error.code === "site_collection_required");
 
+    await new IdentityService(database).setupAdmin("a-test-only-backup-password");
     const backupConfig = { dataDirectory, backupDirectory, intervalMilliseconds: 86_400_000, keepCount: 7, masterKey: keyMaster };
     const backup = await createLocalBackup(backupConfig);
     database.close(); database = null;

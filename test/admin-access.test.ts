@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
 import { runAllowlistRecovery } from "../src/identity/disable-admin-allowlist.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { createIpPolicy } from "../src/infrastructure/network/ip-policy.ts";
+import { createIpPolicy, normalizeIpAddress } from "../src/infrastructure/network/ip-policy.ts";
 import { adminAccessSchema, createAdminAccessPolicy } from "../src/settings/admin-access.ts";
 import { createApp } from "../src/http/app.ts";
 import {
-  createConfiguredHttpServices, createConfiguredLegacyHttpServices,
+  createConfiguredHttpServices,
   HTTP_TEST_ADMIN_PASSWORD,
 } from "./http-fixture.ts";
 import { disableAdministratorAllowlist } from "../src/identity/allowlist-recovery.ts";
@@ -43,6 +42,10 @@ describe("administrator IP allowlist", () => {
       ["192.0.2.1:80"],
       ["0.0.0.0/0"],
       ["::/0"],
+      ["::/32"],
+      ["::ffff:192.0.2.0/24"],
+      ["::ffff:192.0.2.10/32"],
+      ["::ffff:0.0.0.0/96"],
       ["::/129"],
       Array(101).fill("192.0.2.1"),
     ])
@@ -50,6 +53,11 @@ describe("administrator IP allowlist", () => {
         adminAccessSchema.safeParse({ enabled: false, cidrs }).success,
         false,
       );
+    assert.equal(normalizeIpAddress("::ffff:c000:020a"), "192.0.2.10");
+    assert.equal(normalizeIpAddress("0:0:0:0:0:ffff:192.0.2.10"), "192.0.2.10");
+    const mappedProxy = createIpPolicy(["::ffff:c000:020a/32"]);
+    assert.equal(mappedProxy.isTrusted("192.0.2.10"), true);
+    assert.equal(mappedProxy.isTrusted("1.2.3.4"), false);
     assert.equal(
       adminAccessSchema.safeParse({ enabled: true, cidrs: [] }).success,
       false,
@@ -297,33 +305,19 @@ describe("administrator IP allowlist", () => {
         rmSync(directory, { recursive: true, force: true });
       }
     });
-  it("migrates schema 31 with disabled defaults and refuses invalid policy state", async () => {
+  it("refuses invalid allowlist policy state and invalid recovery CLI arguments", async () => {
     const directory = mkdtempSync(
       join(tmpdir(), "perpay-allowlist-migration-"),
     );
-    const services = await createConfiguredLegacyHttpServices({
+    const services = await createConfiguredHttpServices({
       directory,
       apiSecret: null,
       collectionCodePayload: "https://qr.alipay.com/allowlist-migration",
     });
     let reopened: AppDatabase | undefined;
     try {
-      const before = services.settings.view();
+      const before = services.settings.instanceView();
       services.database.close();
-      const old = new DatabaseSync(services.config.databasePath);
-      try {
-        old.exec(
-          "DROP TABLE ledger_scan_gate; ALTER TABLE runtime_configuration DROP COLUMN provider_minimum_scan_interval_milliseconds; DELETE FROM schema_migrations WHERE version = 33; ALTER TABLE runtime_configuration DROP COLUMN admin_access; DELETE FROM schema_migrations WHERE version = 32;",
-        );
-      } finally {
-        old.close();
-      }
-      await assert.rejects(
-        disableAdministratorAllowlist({
-          dataDirectory: services.config.dataDir,
-          confirmed: true,
-        }),
-      );
       reopened = await AppDatabase.open(services.config.databasePath, { masterKey: services.config.masterKey });
       const store = new RuntimeSettingsStore(
         reopened,

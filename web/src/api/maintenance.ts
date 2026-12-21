@@ -1,7 +1,7 @@
 import { ApiError, getSessionRequestGeneration, result, type BackupFile } from "@/api/client";
 import { client } from "@/api/generated/client.gen";
 
-export type MaintenanceKind = "BACKUP" | "RESTORE" | "DELETE_BACKUP" | "ARCHIVE";
+export type MaintenanceKind = "BACKUP" | "RESTORE" | "DELETE_BACKUP";
 export type MaintenanceJob = {
   id: string;
   kind: MaintenanceKind;
@@ -11,19 +11,19 @@ export type MaintenanceJob = {
   started_at: number;
   finished_at: number | null;
   error: string | null;
-  result: { archive_id?: string; backup_name?: string; safety_backup_name?: string; requires_login?: boolean } | null;
+  result: { backup_name?: string; safety_backup_name?: string; requires_login?: boolean } | null;
 };
 export type MaintenanceState = { active: MaintenanceJob | null; latest: MaintenanceJob | null };
 export type MaintenanceRequest = { operation_id: string } & (
   { kind: "BACKUP" } |
-  { kind: "ARCHIVE"; before: string } |
   { kind: "RESTORE" | "DELETE_BACKUP"; name: string; expected_sha256: string }
 );
 export type ManagedBackupFile = BackupFile & { sha256: string | null; safety_backup?: boolean };
 export const maintenanceKey = ["maintenance"] as const;
 
 export function maintenanceJobRequiresLogin(job: MaintenanceJob | null | undefined): boolean {
-  return (job?.status === "SUCCEEDED" || job?.status === "FAILED") && job.result?.requires_login === true;
+  return (job?.status === "SUCCEEDED" || job?.status === "FAILED") &&
+    job.stage !== "recovery_required" && job.result?.requires_login === true;
 }
 
 export async function getMaintenanceState(signal: AbortSignal): Promise<MaintenanceState> {

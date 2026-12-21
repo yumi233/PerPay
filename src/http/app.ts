@@ -1,35 +1,45 @@
 import { assertSiteOrder, assertSiteResource, assertSiteLedger, SITE_ADMIN_ROUTES } from "../sites/admin-scope.ts";
 import { AlipayAccountError, alipayAccountIdSchema, createAlipayAccountInputSchema, updateAlipayAccountInputSchema, type AlipayAccountView } from "../alipay-accounts/model.ts";
 import type { AlipayAccountService } from "../alipay-accounts/service.ts";
-import { siteOverview } from "./site-overview.ts";
-import { collectionCodeInputSchema, providerApplicationInputSchema, instanceDisplayInputSchema, isProductionProvider } from "../settings/model.ts";
+import { siteOverview, warmSiteOverviewIndexes } from "./site-overview.ts";
+import { instanceDisplayInputSchema, isProductionProvider } from "../settings/model.ts";
 import { SiteError, type SiteStore } from "../sites/store.ts";
 import { registerEpayRoutes } from "../epay/http.ts";
-import { createReadStream } from "node:fs";
+import { EpayProtocolError } from "../epay/protocol.ts";
 import { Readable } from "node:stream";
-import { listHistoryArchives, readHistoryArchiveOrders, readHistoryArchiveOrder, readHistoryArchiveRecords, getHistoryArchiveDownload, deleteHistoryArchive, recoverDeletedHistoryArchives } from "../archive/store.ts";
-import { HistoryArchiveError } from "../archive/model.ts";
 import type { MaintenanceController } from "../maintenance/controller.ts";
 import { MaintenanceError, maintenanceRequestSchema } from "../maintenance/model.ts";
 import { EpayError, hasEpaySchema, readEpayOrder } from "../epay/store.ts";
-import { changeSiteClientIdInputSchema, createSiteInputSchema, updateSiteInputSchema, updateSiteDefaultsInputSchema, siteClientIdSchema, type SiteSnapshot } from "../sites/model.ts";
+import {
+  canonicalSiteFilterScope,
+  changeSiteClientIdInputSchema,
+  createSiteInputSchema,
+  normalizeSiteClientIds,
+  parseSiteClientIdFilter,
+  siteClientIdSchema,
+  updateSiteDefaultsInputSchema,
+  updateSiteInputSchema,
+  type SiteSnapshot,
+} from "../sites/model.ts";
 import { collectionPolicyInputSchema } from "../settings/collection-policy.ts";
 import { readLedgerFailureDiagnostic, type LedgerDiagnostics } from "../ledger/diagnostics.ts";
 import { HealthProbeCache } from "../infrastructure/health-probe-cache.ts";
 import type { CheckoutVerification } from "../shared/checkout-verification.ts";
-import type { LedgerManualScanRequest, LedgerManualScanStatus } from "../shared/ledger-manual-scan.ts";
+import type { LedgerManualScanRequest, LedgerManualScanStatus } from "../runtime/ledger-manual-scan.ts";
 import { adminAccessInputSchema, readAdminAccess, createAdminAccessPolicy } from "../settings/admin-access.ts";
 import { exportOrders, orderExportSchema } from "./order-export.ts";
 import { adminOrderIdentities, type OrderIdentitySummary } from "./admin-order-summary.ts";
 import { loadReconciliationIssueContexts, reconciliationIssueContext, type ReconciliationIssueContext } from "./reconciliation-issue-context.ts";
-import { adminOrderNotificationSummaries } from "./admin-order-notification-summary.ts";
+import { adminOrderNotificationSummaries, latestOrderNotification } from "./admin-order-notification-summary.ts";
 import { readManualCandidateQuery } from "./manual-candidates.ts";
+import { manualLedgerBlocked } from "../reconciliation/manual-eligibility.ts";
 import type { ManualRecommendation } from "../reconciliation/manual-candidates.ts";
 import { MATCH_SORT_FIELDS, CONFLICT_SORT_FIELDS, EXCEPTION_SORT_FIELDS, WORK_ITEM_SORT_FIELDS, type MatchSort, type ConflictSort, type ExceptionSort, type WorkItemSort } from "../shared/list-query.ts";
-import { ListQueryError, readListQuery, isDefaultQuery, ORDER_SORT_FIELDS, DELIVERY_SORT_FIELDS, type ListQuery, type OrderSort, type DeliverySort } from "../shared/list-query.ts";
+import { SearchBusyError } from "../database/search.ts";
+import { ListQueryError, readListQuery, ORDER_SORT_FIELDS, DELIVERY_SORT_FIELDS, type ListQuery, type OrderSort, type DeliverySort } from "../shared/list-query.ts";
 import { encodeListCursor, decodeListCursor } from "./list-cursor.ts";
 import { readAdminLedgerPage, readAdminLedgerDetail } from "../ledger/admin-query.ts";
-import { adminLedgerEntryAccount, adminLedgerEntryEnvironment, resolveAdminLedgerEnvironment, readAdminLedgerPageQuery, encodeAdminLedgerCursor } from "./admin-ledger-query.ts";
+import { adminLedgerEntryAccount, adminLedgerEntryEnvironment, readAdminLedgerPageQuery, encodeAdminLedgerCursor } from "./admin-ledger-query.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 
 import type { HttpBindings } from "@hono/node-server";
@@ -41,7 +51,7 @@ import { z } from "zod";
 import type { BackupHealth } from "../backup/runner.ts";
 import { BackupDownloadError, createBackupCatalogProvider, openBackupDownload } from "../backup/catalog.ts";
 import type { AppConfig } from "../config.ts";
-import type { AppDatabase } from "../database/database.ts";
+import { DatabaseLeaseUnavailable, type AppDatabase } from "../database/database.ts";
 import { IdentityError, IdentityService, MIN_ADMIN_PASSWORD_CHARACTERS, type AuthenticatedSession } from "../identity/service.ts";
 import { SetupToken } from "../identity/setup-token.ts";
 import {
@@ -77,7 +87,6 @@ import { digestCheckoutToken, isCanonicalCheckoutToken } from "../orders/checkou
 import { OrderError, type CreateOrderResult, type OrderErrorCode, type OrderService } from "../orders/service.ts";
 import {
   financialDecisionRequestSchema,
-  linkedFinancialDecisionRequestSchema,
   manualSettlementRequestSchema,
   ReconciliationError,
   type FinancialDecisionResult,
@@ -115,7 +124,12 @@ import {
 } from "../notifications/index.ts";
 import type { SiteRetryWebhookInput } from "../notifications/site-processor.ts";
 import type { SiteBatchRetryWebhookInput } from "../runtime/controller.ts";
-import { verifyApiRequestSignature, type ApiRequestAuthentication } from "../security/api-signature.ts";
+import {
+  ApiSignatureError,
+  validateApiClientId,
+  verifyApiRequestSignature,
+  type ApiRequestAuthentication,
+} from "../security/api-signature.ts";
 import type {
   PaymentRuntimeStatus,
   RevisionedLedgerHealth,
@@ -124,38 +138,51 @@ import type {
 import {
   advancedSettingsInputSchema,
   backupSettingsInputSchema,
-  displaySettingsInputSchema,
-  collectionSettingsInputSchema,
-  providerSettingsInputSchema,
   regenerateProviderApplicationKeySchema,
   activateProviderApplicationKeySchema,
   applicationKeyChangeActionSchema,
-  RUNTIME_SECRET_NAMES,
   RuntimeSettingsService,
   SettingsError,
-  webhookSettingsInputSchema,
-  type RuntimeSecretName,
 } from "../settings/index.ts";
 import { SettingsFieldError } from "../settings/validation.ts";
-import { collectionCodeError } from "../shared/collection-code.ts";
 import { APP_VERSION } from "../version.ts";
-import { OfficialUpdateChecker, UpdateCheckUnavailable } from "../update/checker.ts";
-import { SelfUpdateError, SelfUpdateService, selfUpdateApplyRequestSchema } from "../update/self-update.ts";
+import {
+  OfficialUpdateChecker,
+  UpdateCheckUnavailable,
+  type OfficialUpdateChannel,
+  type OfficialUpdateResult,
+} from "../update/checker.ts";
 import { PublicCheckoutRateLimiter } from "./public-checkout-rate-limit.ts";
 import { parseStrictJson, StrictJsonError } from "./strict-json.ts";
 import {
   type CheckoutPageInitialError,
+  isCheckoutFrontendReady,
   renderCheckoutPage,
+  renderCheckoutPreviewShell,
   renderCheckoutRejection,
 } from "./web/checkout.ts";
+import {
+  CheckoutThemeError,
+  CheckoutThemeStore,
+  checkoutAssetKindSchema,
+  checkoutAssetOwnerIdSchema,
+  checkoutAssetOwnerTypeSchema,
+  checkoutThemeIdSchema,
+  createCheckoutThemeInputSchema,
+  deleteCheckoutThemeInputSchema,
+  syncCheckoutThemeInputSchema,
+  updateCheckoutThemeInputSchema,
+} from "../checkout-themes/index.ts";
+import { CHECKOUT_ASSET_RULES, isCheckoutAssetKind, isCheckoutAssetVersion } from "../shared/checkout-asset.ts";
 import { CollectionCodeRenderError, CollectionCodeSvgCache } from "./web/collection-code.ts";
-import { WEB_ASSET_PATHS, webAsset } from "./web/assets.ts";
+import { WEB_ASSET_PATHS, WEB_ASSET_URLS, webAsset } from "./web/assets.ts";
+import { webAssetResponse } from "./web/asset-response.ts";
 import { loadAdminFrontend } from "./web/admin.ts";
 import { type HttpErrorCode } from "./error-codes.ts";
-import { systemAnalytics } from "./system-analytics.ts";
+import { systemAnalytics, warmSystemAnalyticsIndexes } from "./system-analytics.ts";
 import { AdminOperationError } from "../database/admin-operation-store.ts";
 import { adminCloseOrderRequestSchema } from "../database/order-store.ts";
-import { adminRefundMarks, adminRefundMarkHistory, refundMarkRequestSchema, setAdminRefundMark } from "../database/admin-refund-mark-store.ts";
+import { adminRefundMarks, adminRefundMarkHistory, reviewedRefundMarkRequestSchema, setAdminRefundMark } from "../database/admin-refund-mark-store.ts";
 import type { ActivityRecorder } from "../audit/activity.ts";
 import { auditSiteContext, currentAuditContext } from "../audit/context.ts";
 import { appendAuditEvent } from "../database/identity-store.ts";
@@ -166,6 +193,8 @@ import {
   ADMIN_WORK_ITEM_TYPES,
   ADMIN_WORK_ITEM_VISIBILITIES,
   adminWorkItemPage, adminWorkItemSummary, adminActiveIgnoredWorkItemIds, adminIgnoredWorkItemIds,
+  warmWorkItemsIndex,
+  searchAdminWorkItems,
   ignoreAllAdminWorkItems, ignoreAllWorkItemsSchema,
   ignoreSelectedAdminWorkItems, ignoreSelectedWorkItemsSchema,
   restoreAdminWorkItem, restoreWorkItemSchema,
@@ -238,7 +267,6 @@ const tokenProtectedSetupSchema = setupSchema.required({ setup_token: true });
 const settingsRevisionSchema = z.object({ revision: z.number().int().nonnegative() }).strict();
 const emptyObjectSchema = z.object({}).strict();
 const sessionIdSchema = z.uuid();
-const runtimeSecretNames = new Set<string>(RUNTIME_SECRET_NAMES);
 
 const testPaymentRequestSchema = z.object({
   api_client_id: siteClientIdSchema.optional(),
@@ -264,10 +292,11 @@ const ledgerConflictResolutionSchema = z.object({
 export interface AppDependencies {
   readonly maintenance?: MaintenanceController | undefined;
   readonly activity?: ActivityRecorder | undefined;
-  readonly syncAuditSources?: (() => void | Promise<void>) | undefined;
   readonly alipayAccounts?: AlipayAccountService | undefined;
   readonly accountHealth?: ((accountId: string) => { state: string; lastSuccessAt: number | null; lastErrorCode: string | null; collectionReady: boolean }) | undefined;
+  readonly accountHealthMap?: (() => ReadonlyMap<string, { state: string; lastSuccessAt: number | null; lastErrorCode: string | null; collectionReady: boolean }>) | undefined;
   readonly sites?: SiteStore | undefined;
+  readonly checkoutThemes?: CheckoutThemeStore | undefined;
   readonly config: AppConfig;
   readonly database: AppDatabase;
   readonly identity: IdentityService;
@@ -278,10 +307,14 @@ export interface AppDependencies {
   readonly orders: OrderService;
   readonly startedAt: Date;
   readonly clock?: (() => number) | undefined;
+  readonly apiClock?: (() => number) | undefined;
   readonly demoMode?: boolean;
-  readonly updateChecker?: (Pick<OfficialUpdateChecker, "check"> & Partial<Pick<OfficialUpdateChecker, "refreshAfterSeconds">>) | undefined;
-  readonly selfUpdate?: (Pick<SelfUpdateService, "status" | "apply"> & Partial<Pick<SelfUpdateService, "guardMaintenanceStart">>) | undefined;
-  readonly backupHealth?: (() => BackupHealth | PromiseLike<BackupHealth>) | undefined;
+  readonly updateChecker?: {
+    check(channel?: OfficialUpdateChannel, options?: { refresh?: boolean }): Promise<OfficialUpdateResult>;
+  } | undefined;
+  readonly backupHealth?:
+    | ((() => BackupHealth | PromiseLike<BackupHealth>) & { readonly invalidate?: () => void })
+    | undefined;
   readonly ledger?: LedgerStore | undefined;
   readonly ledgerNextRunAt?: (() => number | null) | undefined;
   readonly ledgerManualScan?: ((accountId?: string) => LedgerManualScanStatus) | undefined;
@@ -318,6 +351,9 @@ const disabledLedgerHealth = Object.freeze({
   consecutiveFailures: 0,
 });
 
+// Static build assets are shared across app instances and in-process restores.
+const adminFrontend = loadAdminFrontend();
+
 const disabledReconciliationHealth = Object.freeze({
   enabled: false,
   paymentRevision: null,
@@ -331,7 +367,7 @@ const disabledReconciliationHealth = Object.freeze({
   continuationPending: false,
 });
 
-const disabledWebhookHealth = Object.freeze({
+const disabledWebhookHealth: WebhookSchedulerHealth = Object.freeze({
   enabled: false,
   state: "idle" as const,
   inFlight: false,
@@ -382,44 +418,53 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
   const publicCheckoutBudget = new PublicCheckoutRateLimiter();
   const manualCheckoutBudget = new PublicCheckoutRateLimiter({sourceBurst:5,sourceRequestsPerSecond:1,globalBurst:30,globalRequestsPerSecond:10});
   const cspReportBudget = new PublicCheckoutRateLimiter({sourceBurst:10,sourceRequestsPerSecond:2,globalBurst:60,globalRequestsPerSecond:20});
-  const collectionCodeCache = new CollectionCodeSvgCache();
-  const probeOperations = new HealthProbeCache<OperationalSummaries>();
-  const adminFrontend = loadAdminFrontend();
-  const updateChecker = dependencies.updateChecker ?? new OfficialUpdateChecker();
-  const selfUpdate = dependencies.selfUpdate ?? new SelfUpdateService({
-    updaterConfig: dependencies.config.updater,
-    maintenance: dependencies.maintenance,
-    demoMode: dependencies.demoMode,
-    clock: dependencies.clock,
+  const apiPreAuthBudget = new PublicCheckoutRateLimiter({
+    sourceBurst: 120,
+    sourceRequestsPerSecond: 30,
+    disableGlobalLimit: true,
   });
-  const backupCatalog = createBackupCatalogProvider(dependencies.config.backupDir);
+  const apiClientBudget = new PublicCheckoutRateLimiter({
+    sourceBurst: 120,
+    sourceRequestsPerSecond: 30,
+    globalBurst: 600,
+    globalRequestsPerSecond: 150,
+  });
+  const collectionCodeCache = new CollectionCodeSvgCache();
+  const checkoutThemes = dependencies.checkoutThemes ?? new CheckoutThemeStore(dependencies.database);
+  const adminSession = requireAdminSession(dependencies.identity, dependencies.config.secureCookies);
+  const probeOperations = new HealthProbeCache<OperationalSummaries>();
+  const updateChecker = dependencies.updateChecker ?? new OfficialUpdateChecker();
+  const backupCatalog = createBackupCatalogProvider(dependencies.config.backupDir, dependencies.database.instanceId());
 
   app.use("*", async (context, next) => {
     const supplied = context.req.header("x-request-id");
     const requestId = supplied && /^[A-Za-z0-9._-]{1,128}$/.test(supplied) ? supplied : randomUUID();
     context.set("requestId", requestId);
-    const cspNonce = randomBytes(18).toString("base64");
-    context.set("cspNonce", cspNonce);
     context.header("x-request-id", requestId);
     context.header("x-content-type-options", "nosniff");
     context.header("x-frame-options", "DENY");
     context.header("referrer-policy", "no-referrer");
     context.header("cache-control", "no-store");
-    context.header("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=()");
-    context.header("cross-origin-resource-policy", "same-origin");
-    context.header("cross-origin-opener-policy", "same-origin");
-    context.header("reporting-endpoints", 'csp-endpoint="/api/public/v1/csp-report"');
-    context.header(
-      "content-security-policy",
-      `default-src 'none'; script-src 'nonce-${cspNonce}' 'strict-dynamic' 'report-sample'; style-src-elem 'self' 'nonce-${cspNonce}'; ` +
-        "style-src-attr 'none'; connect-src 'self'; " +
-        "img-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; " +
-        "base-uri 'none'; form-action 'self'; worker-src 'none'; report-to csp-endpoint",
-    );
-    context.header(
-      "content-security-policy-report-only",
-      "require-trusted-types-for 'script'; report-to csp-endpoint",
-    );
+    const isMachineApi = context.req.path.startsWith("/api/v1/");
+    if (!isMachineApi) {
+      const cspNonce = randomBytes(18).toString("base64");
+      context.set("cspNonce", cspNonce);
+      context.header("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=()");
+      context.header("cross-origin-resource-policy", "same-origin");
+      context.header("cross-origin-opener-policy", "same-origin");
+      context.header("reporting-endpoints", 'csp-endpoint="/api/public/v1/csp-report"');
+      context.header(
+        "content-security-policy",
+        `default-src 'none'; script-src 'nonce-${cspNonce}' 'strict-dynamic' 'report-sample'; style-src-elem 'self' 'nonce-${cspNonce}'; ` +
+          "style-src-attr 'none'; connect-src 'self'; " +
+          "img-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; " +
+          "base-uri 'none'; form-action 'self'; worker-src 'none'; report-to csp-endpoint",
+      );
+      context.header(
+        "content-security-policy-report-only",
+        "require-trusted-types-for 'script'; report-to csp-endpoint",
+      );
+    }
     if (dependencies.config.secureCookies) {
       context.header("strict-transport-security", "max-age=31536000; includeSubDomains");
     }
@@ -436,21 +481,24 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
   });
 
   app.use("*", async (context, next) => {
-    const response = dependencies.maintenance?.response(
-      context.req.raw,
-      remoteAddress(context, dependencies.config.trustedProxy),
-      dependencies.config.secureCookies,
-      adminFrontend,
-      context.get("cspNonce"),
-    );
-    if (response) return context.newResponse(response.body, response);
+    const maintenance = dependencies.maintenance;
+    if (maintenance?.paused) {
+      const response = maintenance.pausedResponse(
+        context.req.raw,
+        () => remoteAddress(context, dependencies.config.trustedProxy),
+        dependencies.config.secureCookies,
+        adminFrontend,
+        context.get("cspNonce"),
+      );
+      if (response) return context.newResponse(response.body, response);
+    }
     await next();
   });
 
   app.use("*", httpActivityMiddleware<AppEnvironment>({
     database: dependencies.database, recorder: dependencies.activity, clock: dependencies.clock,
     requestId: context => context.get("requestId"), sourceAddress: context => remoteAddress(context, dependencies.config.trustedProxy),
-    isStaticAsset: path => path.startsWith("/admin/assets/") || path.startsWith("/assets/") ||
+    isStaticAsset: path => path === "/favicon.ico" || path.startsWith("/admin/assets/") || path.startsWith("/assets/") ||
       adminFrontend?.assets.has(path) === true || WEB_ASSET_PATHS.some(asset => asset === path),
   }));
 
@@ -473,6 +521,12 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
         return context.text("403 — 当前 IP 不允许访问管理员面板。请联系管理员或使用服务器离线恢复命令。", 403);
       }
     }
+    const receipt = dependencies.maintenance?.receiptResponse(
+      context.req.raw,
+      () => remoteAddress(context, dependencies.config.trustedProxy),
+      dependencies.config.secureCookies,
+    );
+    if (receipt) return context.newResponse(receipt.body, receipt);
     await next();
   });
 
@@ -499,6 +553,27 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
   };
   app.use("/api/admin/v1/*", enforceFetchMetadata);
   app.use("/api/public/v1/checkouts/*", enforceFetchMetadata);
+  if (dependencies.demoMode) {
+    const enforceDemoReadOnly: MiddlewareHandler<AppEnvironment> = async (context, next) => {
+      if (!["GET", "HEAD", "OPTIONS"].includes(context.req.method)) {
+        const path = context.req.path;
+        const allowedDemoPost =
+          context.req.method === "POST" &&
+          (path === "/api/admin/v1/session/login" ||
+            path === "/api/admin/v1/session/logout" ||
+            path === "/api/admin/v1/audit-events/export" ||
+            path === "/api/admin/v1/orders/export" ||
+            /^\/api\/admin\/v1\/sites\/[^/]+\/orders\/export$/.test(path));
+        if (!allowedDemoPost) {
+          throw new HttpApiError(403, "demo_read_only", "当前操作不可用。");
+        }
+      }
+      await next();
+    };
+    for (const pattern of ["/api/admin/v1/*", "/api/v1/*", "/api/pay/*", "/api/merchant/*", "/submit.php", "/mapi.php", "/api.php"]) {
+      app.use(pattern, enforceDemoReadOnly);
+    }
+  }
 
   app.get("/healthz", (context) => {
     const database = dependencies.database.probeHealth();
@@ -512,21 +587,22 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
 
   app.get("/readyz", (context) => {
     const database = dependencies.database.probeHealth();
+    if (!database.ok) {
+      probeOperations.clear();
+      return context.json({ status: "not_ready", code: "system_not_ready" }, 503);
+    }
     const runtime = currentRuntimeStatus(dependencies);
     const ledger = currentLedgerHealth(dependencies);
     const reconciliation = currentReconciliationHealth(dependencies);
     const webhook = dependencies.webhookHealth?.() ?? disabledWebhookHealth;
     const collection = collectionFreshness(dependencies, ledger);
     const confirmation = confirmationFreshness(dependencies, reconciliation);
-    if (!database.ok) probeOperations.clear();
-    const operations = database.ok
-      ? probeOperations.read(JSON.stringify([
-          runtime.activeProviderAccountKey, runtime.paymentRevision, runtime.transitioning,
-          dependencies.settings?.status().revision ?? null,
-        ]), () => operationalSummaries(dependencies, true))
-      : operationalSummaries(dependencies, false);
+    const operations = probeOperations.read(JSON.stringify([
+      runtime.activeProviderAccountKey, runtime.paymentRevision, runtime.transitioning,
+      dependencies.settings?.status().revision ?? null,
+    ]), () => operationalSummaries(dependencies, true, false));
     const configured = dependencies.identity.isInitialized() && runtime.configured;
-    const ready = database.ok && configured && !runtime.transitioning &&
+    const ready = configured && !runtime.transitioning &&
       collection.ready && confirmation.ready;
     const degraded = ready && (
       isBackgroundHealthDegraded(ledger, collection.ready) ||
@@ -539,13 +615,7 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     return context.json(
       {
         status: ready ? (degraded ? "degraded" : "ready") : "not_ready",
-        code: ready
-          ? null
-          : !database.ok
-            ? "system_not_ready"
-            : !configured
-              ? "system_not_configured"
-              : "reconciliation_not_ready",
+        code: ready ? null : !configured ? "system_not_configured" : "reconciliation_not_ready",
       },
       ready ? 200 : 503,
     );
@@ -555,18 +625,15 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     app.get(path, (context) => {
       const asset = webAsset(path);
       if (!asset) throw new HttpApiError(404, "asset_not_found", "静态资源不存在");
-      if (context.req.header("if-none-match") === asset.etag) {
-        context.header("etag", asset.etag);
-        context.header("cache-control", "public, max-age=31536000, immutable");
-        return context.body(null, 304);
-      }
-      context.header("content-type", asset.contentType);
-      context.header("etag", asset.etag);
-      context.header("cache-control", "public, max-age=31536000, immutable");
-      if (typeof asset.body === "string") return context.body(asset.body);
-      return context.body(asset.body);
+      const response = webAssetResponse(context.req.raw, asset, "public, max-age=31536000, immutable");
+      return context.newResponse(response.body, response);
     });
   }
+
+  app.get("/favicon.ico", (context) => {
+    context.header("cache-control", "public, max-age=86400");
+    return context.redirect(WEB_ASSET_URLS.defaultFavicon, 302);
+  });
 
   app.get("/", (context) => context.redirect("/admin/", 302));
   const serveAdmin: MiddlewareHandler<AppEnvironment> = async (context) => {
@@ -576,21 +643,42 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     const path = context.req.path;
     const asset = adminFrontend.assets.get(path);
     if (asset) {
-      context.header("etag", asset.etag);
-      context.header("cache-control", path.startsWith("/admin/assets/")
+      const response = webAssetResponse(context.req.raw, asset, path.startsWith("/admin/assets/")
         ? "public, max-age=31536000, immutable"
         : "public, max-age=0, must-revalidate");
-      if (context.req.header("if-none-match") === asset.etag) return context.body(null, 304);
-      context.header("content-type", asset.contentType);
-      return context.body(asset.body);
+      return context.newResponse(response.body, response);
     }
     if (path.startsWith("/admin/assets/") || /\.[^/]+$/.test(path)) {
       throw new HttpApiError(404, "asset_not_found", "静态资源不存在");
     }
     context.header("cache-control", "no-store");
-    return context.html(adminFrontend.render(dependencies.identity.isInitialized(), publicSystemName(dependencies), dependencies.config.setupTokenEnabled, context.get("cspNonce")).replace("<html", dependencies.demoMode ? '<html data-perpay-demo="readonly"' : "<html"));
+    const cspNonce = context.get("cspNonce");
+    context.header(
+      "content-security-policy",
+      `default-src 'none'; script-src 'nonce-${cspNonce}' 'strict-dynamic' 'report-sample'; style-src-elem 'self' 'nonce-${cspNonce}'; ` +
+        "style-src-attr 'none'; connect-src 'self'; " +
+        "img-src 'self' blob:; font-src 'self'; frame-src 'self'; object-src 'none'; frame-ancestors 'none'; " +
+        "base-uri 'none'; form-action 'self'; worker-src 'none'; report-to csp-endpoint",
+    );
+    return context.html(adminFrontend.render(dependencies.identity.isInitialized(), publicSystemName(dependencies), dependencies.config.setupTokenEnabled, cspNonce).replace("<html", dependencies.demoMode ? '<html data-perpay-demo="readonly"' : "<html"));
   };
   app.get("/admin", (context) => context.redirect("/admin/" + new URL(context.req.url).search, 308));
+  app.get("/admin/checkout-preview", adminSession, (context) => {
+    if (!isCheckoutFrontendReady()) {
+      return context.text("公开收银台尚未构建，请运行 npm run build:checkout", 503);
+    }
+    const cspNonce = context.get("cspNonce");
+    context.header("cache-control", "no-store");
+    context.header("x-frame-options", "SAMEORIGIN");
+    context.header(
+      "content-security-policy",
+      `default-src 'none'; script-src 'nonce-${cspNonce}' 'strict-dynamic' 'report-sample'; style-src-elem 'self' 'nonce-${cspNonce}'; ` +
+        "style-src-attr 'none'; connect-src 'self'; " +
+        "img-src 'self' blob:; font-src 'self'; object-src 'none'; frame-ancestors 'self'; " +
+        "base-uri 'none'; form-action 'self'; worker-src 'none'; report-to csp-endpoint",
+    );
+    return context.html(renderCheckoutPreviewShell(cspNonce));
+  });
   app.get("/admin/*", serveAdmin);
 
   app.get("/checkout/:token", (context) => {
@@ -604,6 +692,9 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
       return context.html(renderCheckoutRejection(429, context.get("cspNonce"), acceptLanguage), 429);
     }
     const token = context.req.param("token");
+    if (!isCheckoutFrontendReady()) {
+      return context.text("公开收银台尚未构建，请运行 npm run build:checkout", 503);
+    }
     if (!isCanonicalCheckoutToken(token)) {
       const auditScope = currentAuditContext();
       if (auditScope) auditScope.errorCode = "checkout_not_found";
@@ -614,9 +705,9 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     let initialError: CheckoutPageInitialError | null = null;
     let status: 200 | 404 | 503 = 200;
     try {
-      checkout = publicCheckout(dependencies, token);
-      captureCheckoutAuditContext(dependencies, token);
-      if (checkout.paymentInstructions !== null) requirePaymentEntryReady(dependencies, dependencies.orders.publicCheckoutOrderId(token));
+      const snapshot = publicCheckout(dependencies, token);
+      checkout = snapshot.checkout;
+      if (checkout.paymentInstructions !== null) requirePaymentEntryReady(dependencies, snapshot.alipayAccountId);
     } catch (error) {
       if (error instanceof OrderError) {
         if (error.code === "checkout_not_found") {
@@ -652,12 +743,15 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     }
     if (initialError) { const auditScope = currentAuditContext(); if (auditScope) auditScope.errorCode = initialError.code; }
     if (status === 200) context.header("cache-control", "private, no-cache");
+    if (status === 503 && initialError?.retryAfterSeconds != null) {
+      context.header("retry-after", String(initialError.retryAfterSeconds));
+    }
     return context.html(renderCheckoutPage({
         serverTime: dependencies.clock?.() ?? Date.now(),
         demoMode: dependencies.demoMode ?? false,
         acceptLanguage,
         systemName: checkout?.display?.name ?? publicSystemName(dependencies),
-        helpUrl: checkout?.display ? checkout.display.help_url : publicCheckoutHelp(dependencies),
+        helpUrl: checkout?.display ? checkout.display.help_url : publicCheckoutHelp(),
         notFoundDetail: publicCheckoutNotFoundDetail(dependencies),
       checkoutToken: token,
       internalReturnUrl: new URL(
@@ -665,8 +759,8 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
         dependencies.config.publicOrigin,
       ).href,
       checkout,
-      showProductName: checkout?.display?.show_product_name ?? checkoutProductNameVisible(dependencies),
-      qrImageUrl: checkout?.paymentInstructions === null || checkout === null
+      showProductName: checkout?.display?.show_product_name ?? checkoutProductNameVisible(),
+      qrImageUrl: status === 503 || checkout?.paymentInstructions === null || checkout === null
         ? null
         : `/api/public/v1/checkouts/${encodeURIComponent(token)}/qr.svg`,
       initialError,
@@ -684,15 +778,20 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
         1,
       );
     }
-    const checkout = publicCheckout(dependencies, context.req.param("token"));
-    captureCheckoutAuditContext(dependencies, context.req.param("token"));
+    const { checkout, alipayAccountId } = publicCheckout(dependencies, context.req.param("token"));
     if (checkout.paymentInstructions === null) {
       throw new HttpApiError(404, "checkout_code_not_found", "收款码不可用");
     }
-    requirePaymentEntryReady(dependencies, dependencies.orders.publicCheckoutOrderId(context.req.param("token")));
+    requirePaymentEntryReady(dependencies, alipayAccountId);
     let svg: string;
     try {
-      svg = collectionCodeCache.render(checkout.paymentInstructions.collectionCodePayload);
+      svg = collectionCodeCache.render(checkout.paymentInstructions.collectionCodePayload, {
+        ...(checkout.display?.qr_dot_style ? { dotStyle: checkout.display.qr_dot_style } : {}),
+        ...(checkout.display?.qr_center_badge
+          ? { centerBadge: checkout.display.qr_center_badge }
+          : {}),
+        ...(checkout.display?.qr_fg_color ? { fgColor: checkout.display.qr_fg_color } : {}),
+      });
     } catch (error) {
       if (!(error instanceof CollectionCodeRenderError)) throw error;
       throw new HttpApiError(
@@ -737,6 +836,41 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     return context.body(Buffer.from(logo.bytes));
   });
 
+  app.get("/api/public/v1/checkouts/:token/assets/:kind", (context) => {
+    const sourceAddress = remoteAddress(context, dependencies.config.trustedProxy);
+    if (!publicCheckoutBudget.take(sourceAddress)) {
+      throw new HttpApiError(
+        429,
+        "public_checkout_rate_limited",
+        "公开收银台请求过于频繁",
+        1,
+      );
+    }
+    const rawKind = context.req.param("kind");
+    if (!isCheckoutAssetKind(rawKind)) {
+      throw new HttpApiError(404, "checkout_asset_not_found", "收银台素材不存在");
+    }
+    const token = context.req.param("token");
+    const asset = dependencies.orders.publicCheckoutAsset(token, rawKind);
+    captureCheckoutAuditContext(dependencies, token);
+    if (!asset) {
+      throw new HttpApiError(404, "checkout_asset_not_found", "收银台素材不存在");
+    }
+    const requestedVersion = context.req.query("v");
+    const ext = asset.mime_type === "image/webp" ? "webp" : "png";
+    context.header("content-type", asset.mime_type);
+    context.header("x-content-type-options", "nosniff");
+    context.header("cross-origin-resource-policy", "same-origin");
+    context.header("content-disposition", `inline; filename=checkout-${rawKind}.${ext}`);
+    context.header(
+      "cache-control",
+      requestedVersion === asset.version
+        ? "private, max-age=300"
+        : "no-store",
+    );
+    return context.body(Buffer.from(asset.content));
+  });
+
   app.post("/api/admin/v1/setup", async (context) => {
     requireJsonContentType(context);
     requireSameOrigin(context, dependencies.config.publicOrigin);
@@ -746,7 +880,7 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     }
     const body = await readJson(context, dependencies.config.setupTokenEnabled ? tokenProtectedSetupSchema : setupSchema, MAX_JSON_BODY_BYTES);
     if (dependencies.config.setupTokenEnabled && !setupToken?.matches(body.setup_token ?? "")) {
-      throw new HttpApiError(403, "setup_token_invalid", "初始化令牌无效或已失效，请从服务器最新启动日志重新获取。");
+      throw new HttpApiError(403, "setup_token_invalid", "初始化口令无效或已失效，请从服务器最新启动日志重新获取。");
     }
     await dependencies.identity.setupAdmin(
       body.password,
@@ -784,15 +918,14 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     });
   });
 
-  const adminSession = requireAdminSession(dependencies.identity, dependencies.config.secureCookies);
-
   app.get("/api/admin/v1/maintenance/jobs", adminSession, context => {
     if (!dependencies.maintenance) throw new MaintenanceError(503, "maintenance_unavailable", "维护服务尚未启动");
-    return context.json({ data: dependencies.maintenance.state() });
+    const state = dependencies.maintenance.state();
+    return context.json({ data: { active: state.active, latest: authenticatedJob(state.latest) } });
   });
   app.get("/api/admin/v1/maintenance/jobs/:id", adminSession, context => {
     if (!dependencies.maintenance) throw new MaintenanceError(503, "maintenance_unavailable", "维护服务尚未启动");
-    return context.json({ data: dependencies.maintenance.get(context.req.param("id")) });
+    return context.json({ data: authenticatedJob(dependencies.maintenance.get(context.req.param("id"))) });
   });
   app.post("/api/admin/v1/maintenance/jobs", adminSession, async context => {
     requireSameOrigin(context, dependencies.config.publicOrigin);
@@ -801,59 +934,25 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     const request = await readJson(context, maintenanceRequestSchema, MAX_JSON_BODY_BYTES);
     const session = requireCurrentSession(context, dependencies.identity);
     if (!dependencies.maintenance) throw new MaintenanceError(503, "maintenance_unavailable", "维护服务尚未启动");
-    const startMaintenance = () =>
-      dependencies.maintenance!.start(request, { session, address: remoteAddress(context, dependencies.config.trustedProxy) });
-    const job = selfUpdate.guardMaintenanceStart
-      ? await selfUpdate.guardMaintenanceStart(startMaintenance)
-      : startMaintenance();
-    const details = {
-      kind: job.kind,
-      ...(request.kind === "ARCHIVE" ? { before: request.before } : {}),
-    };
-    try {
-      dependencies.database.write(connection => {
-        const recorded = connection.prepare(
-          "SELECT 1 FROM (SELECT subject_id FROM audit_events WHERE action = 'maintenance.requested' ORDER BY occurred_at DESC, sequence DESC LIMIT 50) WHERE subject_id = ? LIMIT 1",
-        ).get(job.id);
-        if (recorded) return;
-        appendAuditEvent(connection, {
-          occurredAt: dependencies.clock?.() ?? Date.now(),
-          actorType: "ADMIN",
-          actorId: session.session.username,
-          action: "maintenance.requested",
-          outcome: "SUCCESS",
-          subjectType: "maintenance",
-          subjectId: job.id,
-          requestId: context.get("requestId"),
-          context: { siteId: null, siteName: null },
-          details,
-        });
-      });
-    } catch (error) {
-      console.error(JSON.stringify({
-        level: "error",
-        event: "maintenance_request_audit_failed",
-        request_id: context.get("requestId"),
-        error_type: error instanceof Error ? error.name : "unknown_error",
-      }));
-      dependencies.activity?.record({
-        action: "maintenance.requested",
-        sourceType: "HTTP",
-        actorType: "ADMIN",
-        actorId: session.session.username,
-        subjectType: "maintenance",
-        subjectId: job.id,
-        details,
-      });
-    }
+    const job = dependencies.maintenance.start(request, { session, address: remoteAddress(context, dependencies.config.trustedProxy) });
+    const details = { kind: job.kind };
+    recordDeduplicatedAdminAudit(dependencies, context, {
+      actorId: session.session.username,
+      action: "maintenance.requested",
+      subjectType: "maintenance",
+      subjectId: job.id,
+      dedupeSql: "SELECT 1 FROM (SELECT subject_id FROM audit_events WHERE action = 'maintenance.requested' ORDER BY occurred_at DESC, sequence DESC LIMIT 50) WHERE subject_id = ? LIMIT 1",
+      dedupeKey: job.id,
+      failureEvent: "maintenance_request_audit_failed",
+      details,
+    });
     return context.json({ data: job }, 202);
   });
 
   mountAuditRoutes(app, {
     database: dependencies.database, adminSession, clock: dependencies.clock,
     captureState: () => dependencies.activity?.status(),
-    beforeRead: async () => {
-      await dependencies.syncAuditSources?.();
+    beforeRead: () => {
       dependencies.activity?.flushPending();
     },
     exportGuard: async (context, next) => {
@@ -969,61 +1068,6 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     }
   });
 
-  app.get("/api/admin/v1/archives", adminSession, context => {
-    recoverDeletedHistoryArchives(dependencies.database, dependencies.config.dataDir);
-    return context.json({ data: dependencies.database.read(connection => listHistoryArchives(connection, dependencies.config.dataDir)) });
-  });
-
-  app.get("/api/admin/v1/archives/:archiveId", adminSession, context => {
-    const parsed = z.object({ cursor: z.string().uuid().optional(), limit: z.coerce.number().int().min(1).max(100).optional() }).strict().safeParse(context.req.query());
-    if (!parsed.success) throw new HttpApiError(422, "validation_failed", "归档分页参数无效。");
-    const { cursor, limit } = parsed.data;
-    return context.json({ data: dependencies.database.read(connection => readHistoryArchiveOrders(connection, dependencies.config.dataDir,
-      context.req.param("archiveId"), { ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) })) });
-  });
-
-  app.get("/api/admin/v1/archives/:archiveId/orders/:orderId", adminSession, context =>
-    context.json({ data: dependencies.database.read(connection => readHistoryArchiveOrder(connection, dependencies.config.dataDir,
-      context.req.param("archiveId"), context.req.param("orderId"))) }));
-
-  app.get("/api/admin/v1/archives/:archiveId/records", adminSession, context => {
-    const parsed = z.object({ table: z.string().min(1).max(128).optional(), cursor: z.string().regex(/^\d{1,15}$/).optional(),
-      limit: z.coerce.number().int().min(1).max(50).optional() }).strict().safeParse(context.req.query());
-    if (!parsed.success) throw new HttpApiError(422, "validation_failed", "归档记录分页参数无效。");
-    const { table, cursor, limit } = parsed.data;
-    return context.json({ data: dependencies.database.read(connection => readHistoryArchiveRecords(connection, dependencies.config.dataDir,
-      context.req.param("archiveId"), { ...(table ? { table } : {}), ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) })) });
-  });
-
-  app.get("/api/admin/v1/archives/:archiveId/download", adminSession, context => {
-    // Hono routes HEAD through GET and discards the response body.
-    if (context.req.method === "HEAD") {
-      return context.body(null, 405, { allow: "GET" });
-    }
-    const file = dependencies.database.read(connection => getHistoryArchiveDownload(connection, dependencies.config.dataDir, context.req.param("archiveId")));
-    const session = requireCurrentSession(context, dependencies.identity);
-    dependencies.database.write(connection => appendAuditEvent(connection, {
-      occurredAt: dependencies.clock?.() ?? Date.now(), actorType: "ADMIN", actorId: session.session.username,
-      action: "history.archive.download_requested", outcome: "SUCCESS", subjectType: "history_archive", subjectId: file.archive.archive_id,
-      requestId: context.get("requestId"), details: { sha256: file.archive.sha256, size_bytes: file.archive.size_bytes },
-    }));
-    return context.body(Readable.toWeb(createReadStream(file.path)) as ReadableStream, 200, {
-      "content-type": "application/vnd.sqlite3", "content-length": String(file.archive.size_bytes),
-      "content-disposition": `attachment; filename="${file.fileName}"`,
-    });
-  });
-
-  app.delete("/api/admin/v1/archives/:archiveId", adminSession, async context => {
-    requireJsonContentType(context);
-    requireSameOrigin(context, dependencies.config.publicOrigin);
-    requireCsrf(context, dependencies.identity, dependencies.config.secureCookies);
-    if (dependencies.demoMode) throw new HttpApiError(403, "demo_read_only", "当前操作不可用。");
-    const body = await readJson(context, z.object({ expected_sha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict(), MAX_JSON_BODY_BYTES);
-    requireCurrentSession(context, dependencies.identity);
-    return context.json({ data: deleteHistoryArchive(dependencies.database, dependencies.config.dataDir, context.req.param("archiveId"), body.expected_sha256,
-      dependencies.clock?.() ?? Date.now()) });
-  });
-
   app.post("/api/admin/v1/system/ledger/scan", adminSession, async (context) => {
     requireJsonContentType(context);
     requireSameOrigin(context, dependencies.config.publicOrigin);
@@ -1048,42 +1092,16 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     };
     const scanSubjectType = body.alipay_account_id ? "alipay_account" : "ledger";
     const scanSubjectId = body.alipay_account_id ?? request.id;
-    try {
-      dependencies.database.write(connection => {
-        const recorded = connection.prepare(
-          "SELECT 1 FROM (SELECT details_json FROM audit_events WHERE action = 'ledger.manual_scan_requested' ORDER BY occurred_at DESC, sequence DESC LIMIT 50) WHERE json_extract(details_json, '$.scan_request_id') = ? LIMIT 1",
-        ).get(request.id);
-        if (recorded) return;
-        appendAuditEvent(connection, {
-          occurredAt: dependencies.clock?.() ?? Date.now(),
-          actorType: "ADMIN",
-          actorId: session.session.username,
-          action: "ledger.manual_scan_requested",
-          outcome: "SUCCESS",
-          subjectType: scanSubjectType,
-          subjectId: scanSubjectId,
-          requestId: context.get("requestId"),
-          context: { siteId: null, siteName: null },
-          details: scanDetails,
-        });
-      });
-    } catch (error) {
-      console.error(JSON.stringify({
-        level: "error",
-        event: "ledger_manual_scan_audit_failed",
-        request_id: context.get("requestId"),
-        error_type: error instanceof Error ? error.name : "unknown_error",
-      }));
-      dependencies.activity?.record({
-        action: "ledger.manual_scan_requested",
-        sourceType: "HTTP",
-        actorType: "ADMIN",
-        actorId: session.session.username,
-        subjectType: scanSubjectType,
-        subjectId: scanSubjectId,
-        details: scanDetails,
-      });
-    }
+    recordDeduplicatedAdminAudit(dependencies, context, {
+      actorId: session.session.username,
+      action: "ledger.manual_scan_requested",
+      subjectType: scanSubjectType,
+      subjectId: scanSubjectId,
+      dedupeSql: "SELECT 1 FROM (SELECT details_json FROM audit_events WHERE action = 'ledger.manual_scan_requested' ORDER BY occurred_at DESC, sequence DESC LIMIT 50) WHERE json_extract(details_json, '$.scan_request_id') = ? LIMIT 1",
+      dedupeKey: request.id,
+      failureEvent: "ledger_manual_scan_audit_failed",
+      details: scanDetails,
+    });
     return context.json({ data: request }, 202);
   });
 
@@ -1099,7 +1117,6 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     }
     try {
       const data = await updateChecker.check(channel, { refresh: refresh === "true" });
-      context.header("x-perpay-update-refresh-after", String(updateChecker.refreshAfterSeconds?.(channel) ?? 0));
       return context.json({ data });
     } catch (error) {
       if (!(error instanceof UpdateCheckUnavailable)) throw error;
@@ -1107,88 +1124,39 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     }
   });
 
-  app.get("/api/admin/v1/system/update/status", adminSession, async (context) =>
-    context.json({ data: await selfUpdate.status() }),
-  );
-
-  app.post("/api/admin/v1/system/update/apply", adminSession, async (context) => {
-    requireSameOrigin(context, dependencies.config.publicOrigin);
-    requireCsrf(context, dependencies.identity, dependencies.config.secureCookies);
-    requireJsonContentType(context);
-    const request = await readJson(context, selfUpdateApplyRequestSchema, MAX_JSON_BODY_BYTES);
-    const session = requireCurrentSession(context, dependencies.identity);
-    const job = await selfUpdate.apply(request, {
-      session,
-      address: remoteAddress(context, dependencies.config.trustedProxy),
-    });
-    const updateDetails = {
-      target_version: job.target_version,
-      previous_version: job.previous_version,
-      create_backup: request.create_backup,
-    };
-    try {
-      dependencies.database.write(connection => {
-        const recorded = connection.prepare(
-          "SELECT 1 FROM (SELECT subject_id FROM audit_events WHERE action = 'system.update_requested' ORDER BY occurred_at DESC, sequence DESC LIMIT 50) WHERE subject_id = ? LIMIT 1",
-        ).get(job.id);
-        if (recorded) return;
-        appendAuditEvent(connection, {
-          occurredAt: dependencies.clock?.() ?? Date.now(),
-          actorType: "ADMIN",
-          actorId: session.session.username,
-          action: "system.update_requested",
-          outcome: "SUCCESS",
-          subjectType: "instance",
-          subjectId: job.id,
-          requestId: context.get("requestId"),
-          context: { siteId: null, siteName: null },
-          details: updateDetails,
-        });
-      });
-    } catch (error) {
-      console.error(JSON.stringify({
-        level: "error",
-        event: "system_update_request_audit_failed",
-        request_id: context.get("requestId"),
-        error_type: error instanceof Error ? error.name : "unknown_error",
-      }));
-      dependencies.activity?.record({
-        action: "system.update_requested",
-        sourceType: "HTTP",
-        actorType: "ADMIN",
-        actorId: session.session.username,
-        subjectType: "instance",
-        subjectId: job.id,
-        details: updateDetails,
-      });
-    }
-    return context.json({ data: job }, 202);
-  });
-
-  app.get("/api/admin/v1/system/analytics", adminSession, (context) => {
+  app.get("/api/admin/v1/system/analytics", adminSession, async (context) => {
     const values = adminQuery(context);
     const rawRange = values.get("range");
     const clientId = values.get("api_client_id");
     if (values.size > (rawRange === null ? 0 : 1) + (clientId === null ? 0 : 1) || [...values.keys()].some(key => key !== "range" && key !== "api_client_id") || (clientId !== null && !siteClientIdSchema.safeParse(clientId).success) || (rawRange !== null && !/^(?:7|30|90)$/.test(rawRange))) {
       throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
     }
+    await warmSystemAnalyticsIndexes(dependencies.database);
     return context.json({ data: systemAnalytics(dependencies.database, rawRange === null ? 30 : Number(rawRange), dependencies.clock?.() ?? Date.now(), clientId) });
   });
 
-  app.get("/api/admin/v1/work-items/summary", adminSession, (context) => {
+  app.get("/api/admin/v1/work-items/summary", adminSession, async (context) => {
     const values = adminQuery(context);
-    const clientId = values.get("api_client_id");
-    if ([...values.keys()].some(key => key !== "api_client_id") || values.getAll("api_client_id").length > 1 ||
-      (clientId !== null && !siteClientIdSchema.safeParse(clientId).success)) {
+    const rawClientId = values.get("api_client_id");
+    const clientIds = rawClientId === null ? null : parseSiteClientIdFilter(rawClientId);
+    if (
+      [...values.keys()].some(key => key !== "api_client_id") ||
+      values.getAll("api_client_id").length > 1 ||
+      (rawClientId !== null && clientIds === null)
+    ) {
       throw new HttpApiError(422, "validation_failed", "网站筛选无效");
     }
+    await warmWorkItemsIndex(dependencies.database);
     // Return only the visible total, not a misleading per-site zero for unallocated conflicts.
-    return context.json({ data: { total: adminWorkItemSummary(dependencies.database, clientId).total } });
+    return context.json({ data: { total: adminWorkItemSummary(dependencies.database, clientIds).total } });
   });
 
-  app.get("/api/admin/v1/work-items", adminSession, (context) => {
+  app.get("/api/admin/v1/work-items", adminSession, async (context) => {
     const query = readAdminWorkItemPageQuery(context);
-    const page = adminWorkItemPage(dependencies.database, query);
+    if (!query.query.q && query.visibility === "ACTIVE") await warmWorkItemsIndex(dependencies.database);
+    const page = query.query.q
+      ? await searchAdminWorkItems(dependencies.database, query, context.req.raw.signal)
+      : adminWorkItemPage(dependencies.database, query);
     const identities = adminOrderIdentities(
       dependencies.database,
       page.items.flatMap(item => item.orderId ? [item.orderId] : []),
@@ -1199,7 +1167,7 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
         order_summary: item.orderId ? identities.get(item.orderId) ?? null : null,
       })),
       page: {
-        next_cursor: encodeAdminWorkItemCursor(page.nextCursor, query.type, query.visibility, query.query, query.apiClientId),
+        next_cursor: encodeAdminWorkItemCursor(page.nextCursor, query.type, query.visibility, query.query, query.apiClientIds),
       },
     });
   });
@@ -1286,11 +1254,18 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     const input = await readJson(context, orderExportSchema, MAX_JSON_BODY_BYTES);
     requireCurrentSession(context, dependencies.identity);
     const csv = exportOrders(dependencies.database, input, dependencies.clock?.() ?? Date.now());
+    const exportSiteIds = normalizeSiteClientIds(input.api_client_id, input.api_client_ids);
     dependencies.database.write(connection => appendAuditEvent(connection, {
       occurredAt: dependencies.clock?.() ?? Date.now(), actorType: "ADMIN", actorId: context.get("adminSession").session.username,
       action: "orders.export_generated", outcome: "SUCCESS", subjectType: "order_export", requestId: context.get("requestId"),
-      context: auditSiteContext(connection, context.get("adminSiteId") ?? input.api_client_id ?? null),
-      details: { created_from: input.created_from, created_to: input.created_to, output_bytes: Buffer.byteLength(csv, "utf8") },
+      context: auditSiteContext(connection, context.get("adminSiteId") ?? (exportSiteIds.length === 1 ? exportSiteIds[0]! : null)),
+      details: {
+        created_from: input.created_from,
+        created_to: input.created_to,
+        output_bytes: Buffer.byteLength(csv, "utf8"),
+        ...(input.alipay_account_id ? { alipay_account_id: input.alipay_account_id } : {}),
+        ...(exportSiteIds.length > 1 ? { api_client_ids: exportSiteIds } : {}),
+      },
     }));
     return context.body(csv, 200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": 'attachment; filename="perpay-orders.csv"', "Cache-Control": "no-store" });
   });
@@ -1315,21 +1290,6 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
       },
     });
   });
-
-  app.get(
-    "/api/admin/v1/orders/by-merchant-no/:merchantOrderNo",
-    adminSession,
-    (context) => {
-      const parsed = merchantOrderNumberSchema.safeParse(context.req.param("merchantOrderNo"));
-      if (!parsed.success) throw orderNotFoundHttpError();
-      const values = adminQuery(context);
-      const clientIds = values.getAll("api_client_id");
-      if (dependencies.sites && (clientIds.length !== 1 || !siteClientIdSchema.safeParse(clientIds[0]).success)) throw new HttpApiError(422, "validation_failed", "请指定商户订单号所属的业务网站");
-      const service = dependencies.sites ? dependencies.orders.forSite(clientIds[0]!) : dependencies.orders;
-      const order = service.adminGetByMerchantOrderNumber(parsed.data);
-      return context.json({ data: { ...serializeAdminOrderDetail(order, dependencies.database, dependencies.reconciliation), refund_mark: adminRefundMarks(dependencies.database, [order.orderId]).get(order.orderId)!, refund_mark_history: adminRefundMarkHistory(dependencies.database, order.orderId) } });
-    },
-  );
 
   app.get(
     "/api/admin/v1/orders/:orderId/notifications/deliveries",
@@ -1377,7 +1337,17 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
   );
 
   registerEpayRoutes(app, dependencies, {
-    adminSession, financialWrite, readJson, readBody: readBodyLimited,
+    adminSession, financialWrite, readJson,
+    async readBody(context, maximumBytes) {
+      try {
+        return await readBodyLimited(context, maximumBytes);
+      } catch (error) {
+        if (error instanceof HttpApiError && error.code === "request_body_too_large") {
+          throw new EpayProtocolError("invalid_parameter", `表单编码后不能超过 ${maximumBytes / 1024} KiB，请缩短地址或透传参数。`);
+        }
+        throw error;
+      }
+    },
     audit: context => {
       if (dependencies.demoMode) throw new HttpApiError(403, "demo_read_only", "当前操作不可用。");
       requireCurrentSession(context, dependencies.identity);
@@ -1393,7 +1363,10 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
   });
 
   if (dependencies.sites) {
-    app.get("/api/admin/v1/sites/overview", adminSession, context => context.json(siteOverview(dependencies.database, new URL(context.req.url).searchParams, dependencies.clock?.() ?? Date.now())));
+    app.get("/api/admin/v1/sites/overview", adminSession, async context => {
+      await warmSiteOverviewIndexes(dependencies.database);
+      return context.json(siteOverview(dependencies.database, new URL(context.req.url).searchParams, dependencies.clock?.() ?? Date.now()));
+    });
     const sites = dependencies.sites;
     const siteId = (context: Context<AppEnvironment>) => {
       const parsed = siteClientIdSchema.safeParse(context.req.param("clientId"));
@@ -1415,8 +1388,8 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
       return context.json({ data: rows.map(serializeSite), page: { next_cursor: rows.length === Number(rawLimit) ? rows.at(-1)!.clientId : null } });
     });
     app.post("/api/admin/v1/sites", adminSession, financialWrite, async context => {
-      const { data: body, raw } = await readJsonWithRaw(context, createSiteInputSchema, MAX_SITE_JSON_BODY_BYTES);
-      const result = sites.create(body, siteWrite(context), Date.now(), { rawInput: raw });
+      const body = await readJson(context, createSiteInputSchema, MAX_SITE_JSON_BODY_BYTES);
+      const result = sites.create(body, siteWrite(context), Date.now());
       context.header("location", "/api/admin/v1/sites/" + encodeURIComponent(result.clientId));
       return context.json({ data: serializeSite(result) }, 201);
     });
@@ -1451,15 +1424,217 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
         const clientId = siteId(context);
         const body = await readJson(context, z.object({ revision: z.number().int().nonnegative() }).strict(), 1024);
         const result = sites.rotateSecret(clientId, purpose, body.revision, siteWrite(context));
-        return context.json({ data: { site: serializeSite(result.site), secret: result.secret } });
+        return context.json({
+          data: {
+            site: serializeSite(result.site),
+            secret: result.secret,
+            ...(purpose === "webhook_secret" ? { key_id: result.site.webhookKeyId } : {}),
+          },
+        });
       });
       app.post(`/api/admin/v1/sites/:clientId/secrets/${purpose}/actions/view`, adminSession, financialWrite, async context => {
         const clientId = siteId(context);
         await readJson(context, z.object({}).strict(), 1024);
-        return context.json({ data: { secret: sites.revealSecret(clientId, purpose, siteWrite(context)) } });
+        const secret = sites.revealSecret(clientId, purpose, siteWrite(context));
+        return context.json({
+          data: {
+            secret,
+            ...(purpose === "webhook_secret" ? { key_id: sites.get(clientId)?.webhookKeyId ?? null } : {}),
+          },
+        });
       });
     }
   }
+  app.get("/api/admin/v1/checkout-themes", adminSession, (context) => {
+    return context.json({ data: checkoutThemes.list() });
+  });
+  app.post("/api/admin/v1/checkout-themes", adminSession, financialWrite, async (context) => {
+    if (dependencies.demoMode) throw new HttpApiError(403, "demo_read_only", "当前操作不可用。");
+    const body = await readJson(context, createCheckoutThemeInputSchema, MAX_SITE_JSON_BODY_BYTES);
+    const created = checkoutThemes.create(body, settingsAuditContext(context, dependencies), dependencies.clock?.() ?? Date.now());
+    return context.json({ data: created }, 201);
+  });
+  app.get("/api/admin/v1/checkout-themes/:themeId", adminSession, (context) => {
+    const themeId = context.req.param("themeId");
+    if (!checkoutThemeIdSchema.safeParse(themeId).success) {
+      throw new HttpApiError(404, "checkout_theme_not_found", "收银台主题不存在。");
+    }
+    const theme = checkoutThemes.get(themeId);
+    if (!theme) throw new HttpApiError(404, "checkout_theme_not_found", "收银台主题不存在。");
+    return context.json({ data: theme });
+  });
+  app.put("/api/admin/v1/checkout-themes/:themeId", adminSession, financialWrite, async (context) => {
+    if (dependencies.demoMode) throw new HttpApiError(403, "demo_read_only", "当前操作不可用。");
+    const themeId = context.req.param("themeId");
+    if (!checkoutThemeIdSchema.safeParse(themeId).success) {
+      throw new HttpApiError(404, "checkout_theme_not_found", "收银台主题不存在。");
+    }
+    const body = await readJson(context, updateCheckoutThemeInputSchema, MAX_SITE_JSON_BODY_BYTES);
+    const result = checkoutThemes.update(themeId, body, settingsAuditContext(context, dependencies), dependencies.clock?.() ?? Date.now());
+    return context.json({ data: result });
+  });
+  app.get("/api/admin/v1/checkout-themes/:themeId/sync-preview", adminSession, (context) => {
+    const themeId = context.req.param("themeId");
+    if (!checkoutThemeIdSchema.safeParse(themeId).success) {
+      throw new HttpApiError(404, "checkout_theme_not_found", "收银台主题不存在。");
+    }
+    return context.json({ data: checkoutThemes.previewSync(themeId) });
+  });
+  app.post("/api/admin/v1/checkout-themes/:themeId/sync", adminSession, financialWrite, async (context) => {
+    if (dependencies.demoMode) throw new HttpApiError(403, "demo_read_only", "当前操作不可用。");
+    const themeId = context.req.param("themeId");
+    if (!checkoutThemeIdSchema.safeParse(themeId).success) {
+      throw new HttpApiError(404, "checkout_theme_not_found", "收银台主题不存在。");
+    }
+    const body = await readJson(context, syncCheckoutThemeInputSchema, 1024);
+    const result = checkoutThemes.syncBoundSites(themeId, body, settingsAuditContext(context, dependencies), dependencies.clock?.() ?? Date.now());
+    return context.json({ data: result });
+  });
+  app.delete("/api/admin/v1/checkout-themes/:themeId", adminSession, financialWrite, async (context) => {
+    if (dependencies.demoMode) throw new HttpApiError(403, "demo_read_only", "当前操作不可用。");
+    const themeId = context.req.param("themeId");
+    if (!checkoutThemeIdSchema.safeParse(themeId).success) {
+      throw new HttpApiError(404, "checkout_theme_not_found", "收银台主题不存在。");
+    }
+    const body = await readJson(context, deleteCheckoutThemeInputSchema, 1024);
+    const result = checkoutThemes.delete(themeId, body, settingsAuditContext(context, dependencies), dependencies.clock?.() ?? Date.now());
+    return context.json({ data: result });
+  });
+
+  const isValidCheckoutAssetOwnerId = (ownerType: "site" | "theme" | "defaults", ownerId: string): boolean => {
+    if (ownerType === "defaults") return ownerId === "defaults";
+    if (ownerType === "site") return siteClientIdSchema.safeParse(ownerId).success;
+    return checkoutThemeIdSchema.safeParse(ownerId).success;
+  };
+
+  app.get("/api/admin/v1/checkout-assets/:ownerType/:ownerId", adminSession, (context) => {
+    const ownerTypeParsed = checkoutAssetOwnerTypeSchema.safeParse(context.req.param("ownerType"));
+    const ownerIdParsed = checkoutAssetOwnerIdSchema.safeParse(context.req.param("ownerId"));
+    if (
+      !ownerTypeParsed.success ||
+      !ownerIdParsed.success ||
+      !isValidCheckoutAssetOwnerId(ownerTypeParsed.data, ownerIdParsed.data)
+    ) {
+      throw new HttpApiError(404, "checkout_asset_owner_not_found", "素材归属不存在。");
+    }
+    const ownerType = ownerTypeParsed.data;
+    const ownerId = ownerIdParsed.data;
+    if (!checkoutThemes.ownerExists(ownerType, ownerId)) {
+      throw new HttpApiError(
+        404,
+        ownerType === "site" ? "site_not_found" : "checkout_asset_owner_not_found",
+        ownerType === "site" ? "业务网站不存在。" : "素材归属不存在。",
+      );
+    }
+    const own = checkoutThemes.getAssetVersions(ownerType, ownerId);
+    let effective = own;
+    if (ownerType === "site" && dependencies.sites) {
+      const site = dependencies.sites.get(ownerId);
+      if (!site) throw new HttpApiError(404, "site_not_found", "业务网站不存在。");
+      effective = checkoutThemes.resolveSiteAssetVersions(
+        ownerId,
+        site.configuration.policy.display.checkout_theme_id,
+      );
+    }
+    return context.json({ data: { own, effective } });
+  });
+
+  app.get("/api/admin/v1/checkout-assets/:ownerType/:ownerId/:kind", adminSession, (context) => {
+    const ownerTypeParsed = checkoutAssetOwnerTypeSchema.safeParse(context.req.param("ownerType"));
+    const ownerIdParsed = checkoutAssetOwnerIdSchema.safeParse(context.req.param("ownerId"));
+    const kindParsed = checkoutAssetKindSchema.safeParse(context.req.param("kind"));
+    if (
+      !ownerTypeParsed.success ||
+      !ownerIdParsed.success ||
+      !kindParsed.success ||
+      !isValidCheckoutAssetOwnerId(ownerTypeParsed.data, ownerIdParsed.data)
+    ) {
+      throw new HttpApiError(404, "checkout_asset_not_found", "收银台素材不存在。");
+    }
+    const ownerType = ownerTypeParsed.data;
+    const ownerId = ownerIdParsed.data;
+    const kind = kindParsed.data;
+    let asset = checkoutThemes.getAsset(ownerType, ownerId, kind);
+    if (!asset && kind !== "support_qr" && ownerType === "site" && dependencies.sites) {
+      const site = dependencies.sites.get(ownerId);
+      if (site?.configuration.policy.display.checkout_theme_id) {
+        asset = checkoutThemes.getAsset("theme", site.configuration.policy.display.checkout_theme_id, kind);
+      }
+    }
+    if (!asset) throw new HttpApiError(404, "checkout_asset_not_found", "收银台素材不存在。");
+    const requestedVersion = context.req.query("v");
+    const ext = asset.mime_type === "image/webp" ? "webp" : "png";
+    context.header("content-type", asset.mime_type);
+    context.header("x-content-type-options", "nosniff");
+    context.header("cross-origin-resource-policy", "same-origin");
+    context.header("content-disposition", `inline; filename=checkout-${kind}.${ext}`);
+    context.header(
+      "cache-control",
+      requestedVersion === asset.version ? "private, max-age=300" : "no-store",
+    );
+    return context.body(Buffer.from(asset.content));
+  });
+
+  app.put("/api/admin/v1/checkout-assets/:ownerType/:ownerId/:kind", adminSession, async (context) => {
+    requireSameOrigin(context, dependencies.config.publicOrigin);
+    requireCsrf(context, dependencies.identity, dependencies.config.secureCookies);
+    if (dependencies.demoMode) throw new HttpApiError(403, "demo_read_only", "当前操作不可用。");
+    const ownerTypeParsed = checkoutAssetOwnerTypeSchema.safeParse(context.req.param("ownerType"));
+    const ownerIdParsed = checkoutAssetOwnerIdSchema.safeParse(context.req.param("ownerId"));
+    const kindParsed = checkoutAssetKindSchema.safeParse(context.req.param("kind"));
+    if (
+      !ownerTypeParsed.success ||
+      !ownerIdParsed.success ||
+      !kindParsed.success ||
+      !isValidCheckoutAssetOwnerId(ownerTypeParsed.data, ownerIdParsed.data)
+    ) {
+      throw new HttpApiError(404, "checkout_asset_owner_not_found", "素材归属或类型无效。");
+    }
+    const mediaType = (context.req.header("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
+    if (mediaType !== "image/png" && mediaType !== "image/webp") {
+      throw new HttpApiError(415, "unsupported_media_type", "仅支持上传静态 PNG 或 WebP 图片。");
+    }
+    const rule = CHECKOUT_ASSET_RULES[kindParsed.data];
+    const expectedVersion = expectedAssetVersion(context);
+    const body = await readBodyLimited(context, rule.maxBytes);
+    const saved = checkoutThemes.upsertAsset(
+      ownerTypeParsed.data,
+      ownerIdParsed.data,
+      kindParsed.data,
+      new Uint8Array(body),
+      expectedVersion,
+      settingsAuditContext(context, dependencies),
+      dependencies.clock?.() ?? Date.now(),
+    );
+    return context.json({ data: saved });
+  });
+
+  app.delete("/api/admin/v1/checkout-assets/:ownerType/:ownerId/:kind", adminSession, async (context) => {
+    requireSameOrigin(context, dependencies.config.publicOrigin);
+    requireCsrf(context, dependencies.identity, dependencies.config.secureCookies);
+    if (dependencies.demoMode) throw new HttpApiError(403, "demo_read_only", "当前操作不可用。");
+    const ownerTypeParsed = checkoutAssetOwnerTypeSchema.safeParse(context.req.param("ownerType"));
+    const ownerIdParsed = checkoutAssetOwnerIdSchema.safeParse(context.req.param("ownerId"));
+    const kindParsed = checkoutAssetKindSchema.safeParse(context.req.param("kind"));
+    if (
+      !ownerTypeParsed.success ||
+      !ownerIdParsed.success ||
+      !kindParsed.success ||
+      !isValidCheckoutAssetOwnerId(ownerTypeParsed.data, ownerIdParsed.data)
+    ) {
+      throw new HttpApiError(404, "checkout_asset_owner_not_found", "素材归属或类型无效。");
+    }
+    checkoutThemes.deleteAsset(
+      ownerTypeParsed.data,
+      ownerIdParsed.data,
+      kindParsed.data,
+      expectedAssetVersion(context),
+      settingsAuditContext(context, dependencies),
+      dependencies.clock?.() ?? Date.now(),
+    );
+    return context.body(null, 204);
+  });
+
   app.get("/api/admin/v1/settings/collection-policy", adminSession, context => context.json({ data: requireSettingsService(dependencies).collectionPolicy() }));
   app.put("/api/admin/v1/settings/collection-policy", adminSession, financialWrite, async context => {
     const body = await readJson(context, collectionPolicyInputSchema, MAX_JSON_BODY_BYTES);
@@ -1489,8 +1664,10 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
 
   app.put("/api/admin/v1/orders/:orderId/refund-mark", adminSession, financialWrite, async (context) => {
     const orderId = requireOrderId(context.req.param("orderId"));
-    const body = await readJson(context, refundMarkRequestSchema, MAX_JSON_BODY_BYTES);
-    return context.json({ data: setAdminRefundMark(dependencies.database, orderId, body, settingsAuditContext(context, dependencies)) });
+    const { order_version, payment_match_id, ...body } = await readJson(context, reviewedRefundMarkRequestSchema, MAX_JSON_BODY_BYTES);
+    return context.json({ data: setAdminRefundMark(dependencies.database, orderId, body, settingsAuditContext(context, dependencies), {
+      orderVersion: order_version, paymentMatchId: payment_match_id,
+    }) });
   });
 
   app.post("/api/admin/v1/orders/:orderId/actions/close", adminSession, financialWrite, async (context) => {
@@ -1546,18 +1723,19 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
   });
 
   if (alipayAccounts) {
-    for (const path of ["/api/admin/v1/settings/provider", "/api/admin/v1/settings/provider/*", "/api/admin/v1/settings/collection"]) {
-      app.use(path, adminSession, financialWrite, () => {
-        throw new HttpApiError(410, "alipay_settings_moved", "支付宝配置已迁移到“支付宝账号”，请打开对应账号后修改。");
-      });
-    }
     const accountId = (context: Context<AppEnvironment>) => {
       const parsed = alipayAccountIdSchema.safeParse(context.req.param("accountId"));
       if (!parsed.success) throw new HttpApiError(404, "alipay_account_not_found", "支付宝账号不存在。");
       return parsed.data;
     };
-    const accountView = (account: AlipayAccountView) => serializeAlipayAccount(account, dependencies);
-    app.get("/api/admin/v1/alipay-accounts", adminSession, context => context.json({ data: alipayAccounts.list().map(accountView) }));
+    const accountView = (
+      account: AlipayAccountView,
+      healthById?: ReadonlyMap<string, { state: string; lastSuccessAt: number | null; lastErrorCode: string | null; collectionReady: boolean }>,
+    ) => serializeAlipayAccount(account, dependencies, healthById);
+    app.get("/api/admin/v1/alipay-accounts", adminSession, context => {
+      const healthById = dependencies.accountHealthMap?.();
+      return context.json({ data: alipayAccounts.list().map(account => accountView(account, healthById)) });
+    });
     app.get("/api/admin/v1/alipay-accounts/:accountId", adminSession, context => context.json({ data: accountView(alipayAccounts.get(accountId(context))) }));
     app.post("/api/admin/v1/alipay-accounts", adminSession, financialWrite, async context => {
       const body = await readJson(context, createAlipayAccountInputSchema, MAX_JSON_BODY_BYTES);
@@ -1640,110 +1818,6 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
   );
 
   app.put(
-    "/api/admin/v1/settings/collection",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      const bytes = await readBodyLimited(context, MAX_JSON_BODY_BYTES);
-      const input = parseJsonBytes(bytes, z.unknown());
-      const legacy = !dependencies.sites && input !== null && typeof input === "object" && "order_ttl_seconds" in input;
-      requireCurrentSession(context, dependencies.identity);
-      const data = await settingsOperation(() => legacy
-        ? requireSettingsService(dependencies).saveCollection(parseJsonBytes(bytes, collectionSettingsInputSchema), settingsAuditContext(context, dependencies))
-        : requireSettingsService(dependencies).saveCollectionCode(parseJsonBytes(bytes, collectionCodeInputSchema), settingsAuditContext(context, dependencies)));
-      return context.json({ data: data });
-    },
-  );
-
-  app.put(
-    "/api/admin/v1/settings/provider",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      const bytes = await readBodyLimited(context, MAX_JSON_BODY_BYTES);
-      const input = parseJsonBytes(bytes, z.unknown());
-      const legacy = !dependencies.sites && input !== null && typeof input === "object" && "scan_interval_seconds" in input;
-      requireCurrentSession(context, dependencies.identity);
-      const data = await settingsOperation(() => legacy
-        ? requireSettingsService(dependencies).saveProvider(parseJsonBytes(bytes, providerSettingsInputSchema), settingsAuditContext(context, dependencies))
-        : requireSettingsService(dependencies).saveProviderApplication(parseJsonBytes(bytes, providerApplicationInputSchema), settingsAuditContext(context, dependencies)));
-      return context.json({ data: data });
-    },
-  );
-
-  app.post(
-    "/api/admin/v1/settings/provider/application-key/actions/generate",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      const body = await readJson(context, settingsRevisionSchema, MAX_JSON_BODY_BYTES);
-      const data = await settingsOperation(() =>
-        requireSettingsService(dependencies).generateProviderApplicationKey(
-          body.revision,
-          settingsAuditContext(context, dependencies),
-        )
-      );
-      return context.json({ data: data }, data.created ? 201 : 200);
-    },
-  );
-
-  app.post(
-    "/api/admin/v1/settings/provider/application-key/actions/regenerate",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      const body = await readJson(context, regenerateProviderApplicationKeySchema, MAX_JSON_BODY_BYTES);
-      const data = await settingsOperation(() => requireSettingsService(dependencies).regenerateProviderApplicationKey(
-        body, settingsAuditContext(context, dependencies),
-      ));
-      return context.json({ data: data }, data.created ? 201 : 200);
-    },
-  );
-
-  app.post(
-    "/api/admin/v1/settings/provider/application-key/actions/activate",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      const body = await readJson(context, activateProviderApplicationKeySchema, MAX_JSON_BODY_BYTES);
-      const data = await settingsOperation(() => requireSettingsService(dependencies).activateProviderApplicationKey(
-        body, settingsAuditContext(context, dependencies), context.req.raw.signal,
-      ));
-      return context.json({ data: data });
-    },
-  );
-
-  app.post(
-    "/api/admin/v1/settings/provider/application-key/actions/discard",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      const body = await readJson(context, applicationKeyChangeActionSchema, MAX_JSON_BODY_BYTES);
-      const data = await settingsOperation(() => requireSettingsService(dependencies).discardProviderApplicationKey(
-        body, settingsAuditContext(context, dependencies),
-      ));
-      return context.json({ data: data });
-    },
-  );
-
-  app.put(
-    "/api/admin/v1/settings/notifications",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      if (dependencies.sites) throw new HttpApiError(410, "site_settings_moved", "此设置已迁移至业务网站，请在对应网站下操作。");
-      const body = await readJson(context, webhookSettingsInputSchema, MAX_JSON_BODY_BYTES);
-      const data = await settingsOperation(() =>
-        requireSettingsService(dependencies).saveWebhook(
-          body,
-          settingsAuditContext(context, dependencies),
-        )
-      );
-      return context.json({ data: data });
-    },
-  );
-
-  app.put(
     "/api/admin/v1/settings/advanced",
     adminSession,
     financialWrite,
@@ -1764,20 +1838,15 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     adminSession,
     financialWrite,
     async (context) => {
-      if (dependencies.sites) {
-        const body = await readJson(context, instanceDisplayInputSchema, MAX_JSON_BODY_BYTES);
-        requireCurrentSession(context, dependencies.identity);
-        const data = await settingsOperation(() => requireSettingsService(dependencies).saveInstanceDisplay(body, settingsAuditContext(context, dependencies)));
-        return context.json({ data });
-      }
-      const body = await readJson(context, displaySettingsInputSchema, MAX_JSON_BODY_BYTES);
+      const body = await readJson(context, instanceDisplayInputSchema, MAX_JSON_BODY_BYTES);
+      requireCurrentSession(context, dependencies.identity);
       const data = await settingsOperation(() =>
-        requireSettingsService(dependencies).saveDisplay(
+        requireSettingsService(dependencies).saveInstanceDisplay(
           body,
           settingsAuditContext(context, dependencies),
         )
       );
-      return context.json({ data: data });
+      return context.json({ data });
     },
   );
 
@@ -1793,68 +1862,14 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
           settingsAuditContext(context, dependencies),
         )
       );
+      dependencies.backupHealth?.invalidate?.();
       return context.json({ data: data });
     },
   );
 
-  app.post(
-    "/api/admin/v1/settings/api-key/actions/rotate",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      if (dependencies.sites) throw new HttpApiError(410, "site_settings_moved", "此设置已迁移至业务网站，请在对应网站下操作。");
-      const body = await readJson(context, settingsRevisionSchema, MAX_JSON_BODY_BYTES);
-      const data = await settingsOperation(() =>
-        requireSettingsService(dependencies).rotateApiSecret(
-          body.revision,
-          settingsAuditContext(context, dependencies),
-        )
-      );
-      return context.json({ data: data }, 201);
-    },
-  );
-
-  app.post(
-    "/api/admin/v1/settings/notification-key/actions/rotate",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      if (dependencies.sites) throw new HttpApiError(410, "site_settings_moved", "此设置已迁移至业务网站，请在对应网站下操作。");
-      const body = await readJson(context, settingsRevisionSchema, MAX_JSON_BODY_BYTES);
-      const data = await settingsOperation(() =>
-        requireSettingsService(dependencies).rotateWebhookSecret(body.revision, settingsAuditContext(context, dependencies)),
-      );
-      return context.json({ data: data }, 201);
-    },
-  );
-
-  app.post(
-    "/api/admin/v1/settings/secrets/:name/actions/reveal",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      await readJson(context, emptyObjectSchema, MAX_JSON_BODY_BYTES);
-      const name = context.req.param("name");
-      if (alipayAccounts && (name === "provider_private_key" || name === "provider_public_key")) throw new HttpApiError(410, "alipay_settings_moved", "支付宝密钥已迁移到对应账号。");
-      if (dependencies.sites && (name === "api_secret" || name === "webhook_secret")) throw new HttpApiError(410, "site_settings_moved", "业务密钥已迁移至对应业务网站。");
-      if (!runtimeSecretNames.has(name)) {
-        throw new HttpApiError(404, "secret_not_found", "密钥不存在");
-      }
-      const value = await settingsOperation(() => Promise.resolve(
-        requireSettingsService(dependencies).revealSecret(
-          name as RuntimeSecretName,
-          settingsAuditContext(context, dependencies),
-        ),
-      ));
-      return context.json({ data: { name, value } });
-    },
-  );
-
   app.get("/api/admin/v1/ledger/entries", adminSession, (context) => {
-    const environment = alipayAccounts ? null : resolveAdminLedgerEnvironment(dependencies.database,
-      () => dependencies.settings?.instanceSnapshot().provider?.environment);
+    const environment = null;
     const query = readAdminLedgerPageQuery(new URL(context.req.url).searchParams, environment);
-    if (environment === null && !alipayAccounts) return context.json({ data: [], page: { next_cursor: null }, environment });
     const page = readAdminLedgerPage(dependencies.database, { ...query, environment });
     return context.json({ data: page.items, page: { next_cursor: encodeAdminLedgerCursor(page.next_cursor, query) }, environment });
   });
@@ -1865,7 +1880,10 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     const environment = adminLedgerEntryEnvironment(dependencies.database, id);
     const detail = environment === null ? null : readAdminLedgerDetail(dependencies.database, environment, id, Boolean(alipayAccounts));
     if (!detail) throw new HttpApiError(404, "ledger_entry_not_found", "支付宝流水不存在");
-    return context.json({ data: detail });
+    // The group is shared by all copies. The review action belongs to the
+    // particular source ID in the request, not necessarily the group's anchor.
+    const allowed = dependencies.database.read(db => !manualLedgerBlocked(db, id));
+    return context.json({ data: { ...detail, manual_settlement_allowed: allowed } });
   });
 
   app.get("/api/admin/v1/ledger/conflicts", adminSession, (context) => {
@@ -2107,6 +2125,11 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
         financialOperationId: body.financial_operation_id,
         orderId: body.order_id,
         ledgerEntryId: body.ledger_entry_id,
+        reviewed: {
+          orderVersion: body.order_version,
+          ledgerMatchCount: body.ledger_match_count,
+          previousRefundOrderIds: body.previous_refund_order_ids,
+        },
         actorId: session.session.username,
         reason: body.reason,
       });
@@ -2115,27 +2138,24 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     },
   );
 
-  app.post(
-    "/api/admin/v1/reconciliation/refunds",
-    adminSession,
-    financialWrite,
-    async (context) => {
-      await readJson(context, linkedFinancialDecisionRequestSchema, MAX_JSON_BODY_BYTES);
-      requireCurrentSession(context, dependencies.identity);
-      throw new AdminOperationError(410, "refund_recording_retired",
-        `退款流水登记接口已退役；请在订单详情中使用管理员退款标记。${publicSystemName(dependencies)} 不执行或验证退款。`);
-    },
-  );
-
-  app.get("/api/admin/v1/webhooks/deliveries", adminSession, (context) => {
+  app.get("/api/admin/v1/webhooks/deliveries", adminSession, async (context) => {
     const query = readWebhookDeliveryPageQuery(context);
-    const page = requireWebhookStore(dependencies).listDeliveries({
-      ...(query.clientId ? { apiClientId: query.clientId } : {}),
+    const store = requireWebhookStore(dependencies);
+    const input = {
+      ...(query.clientIds.length === 1
+        ? { apiClientId: query.clientIds[0]! }
+        : query.clientIds.length > 1
+          ? { apiClientIds: query.clientIds }
+          : {}),
       status: query.status ?? undefined,
+      latestOnly: query.latestOnly,
       query: query.query,
       cursor: query.cursor,
       limit: query.limit,
-    });
+    };
+    const page = query.query.q
+      ? await store.searchDeliveries(input, context.req.raw.signal)
+      : store.listDeliveries(input);
     const identities = adminOrderIdentities(dependencies.database, page.deliveries.map(item => item.orderId));
     const ignored = adminActiveIgnoredWorkItemIds(
       dependencies.database,
@@ -2148,7 +2168,7 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
         order_summary: identities.get(item.orderId) ?? null,
       })),
       page: {
-        next_cursor: encodeWebhookDeliveryCursor(page.nextCursor, query.status, query.query, query.clientId),
+        next_cursor: encodeWebhookDeliveryCursor(page.nextCursor, query.status, query.query, query.clientIds, query.latestOnly),
       },
     });
   });
@@ -2202,17 +2222,14 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
       const body = await readJson(context, webhookReplayRequestSchema, MAX_JSON_BODY_BYTES);
       const session = requireCurrentSession(context, dependencies.identity);
       const store = requireWebhookStore(dependencies);
-      const webhook = dependencies.sites ? undefined : dependencies.settings?.snapshot().webhook;
       const result = store.replay({
         expectedClientId: context.get("adminSiteId"),
         redeliveryId: body.redelivery_id,
         deliveryId,
         actorId: session.session.username,
         reason: body.reason,
-        activeAllowedOrigin: webhook?.enabled === true
-          ? webhook.allowedOrigin
-          : null,
-        now: Date.now(),
+        activeAllowedOrigin: null,
+        now: dependencies.clock?.() ?? Date.now(),
         requestId: context.get("requestId"),
         remoteAddressHash: dependencies.identity.sourceHash(
           remoteAddress(context, dependencies.config.trustedProxy),
@@ -2307,17 +2324,14 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
       const body = await readJson(context, webhookBatchRedeliverRequestSchema, MAX_JSON_BODY_BYTES);
       const session = requireCurrentSession(context, dependencies.identity);
       const store = requireWebhookStore(dependencies);
-      const webhook = dependencies.sites ? undefined : dependencies.settings?.snapshot().webhook;
       const result = store.replayBatch({
         expectedClientId: context.get("adminSiteId"),
         operationId: body.operation_id,
         deliveryIds: body.delivery_ids,
         actorId: session.session.username,
         reason: body.reason,
-        activeAllowedOrigin: webhook?.enabled === true
-          ? webhook.allowedOrigin
-          : null,
-        now: Date.now(),
+        activeAllowedOrigin: null,
+        now: dependencies.clock?.() ?? Date.now(),
         requestId: context.get("requestId"),
         remoteAddressHash: dependencies.identity.sourceHash(
           remoteAddress(context, dependencies.config.trustedProxy),
@@ -2336,11 +2350,20 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
   );
 
   const apiFailureAuditLimiter = new ApiFailureAuditLimiter();
-  const signedApi = (maximumBodyBytes: number) =>
-    requireApiClient(dependencies, maximumBodyBytes, apiFailureAuditLimiter);
+  const signedApi = (
+    maximumBodyBytes: number,
+    options?: { readonly requireDatabaseReady?: boolean },
+  ) =>
+    requireApiClient(
+      dependencies,
+      maximumBodyBytes,
+      apiFailureAuditLimiter,
+      apiPreAuthBudget,
+      apiClientBudget,
+      options,
+    );
 
-  app.post("/api/v1/orders", signedApi(MAX_JSON_BODY_BYTES), (context) => {
-    requirePaymentDatabaseReady(dependencies);
+  app.post("/api/v1/orders", signedApi(MAX_JSON_BODY_BYTES, { requireDatabaseReady: true }), (context) => {
     requireJsonContentType(context);
     const request = parseJsonBytes(context.get("apiRawBody"), createOrderRequestSchema);
     const result = scopedOrders(dependencies, context).create(
@@ -2381,7 +2404,12 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     return context.json({ data: serializeOrder(order, dependencies.config.publicOrigin) });
   });
 
-  app.post("/api/v1/orders/:orderId/actions/close", signedApi(0), (context) => {
+  app.post("/api/v1/orders/:orderId/actions/close", signedApi(1024), (context) => {
+    const rawBody = context.get("apiRawBody");
+    if (rawBody.byteLength > 0) {
+      requireJsonContentType(context);
+      parseJsonBytes(rawBody, emptyObjectSchema);
+    }
     const orderId = requireOrderId(context.req.param("orderId"));
     const order = scopedOrders(dependencies, context).close(orderId);
     return context.json({ data: serializeOrder(order, dependencies.config.publicOrigin) });
@@ -2409,16 +2437,15 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     }
     await readJson(context, emptyObjectSchema, 1024);
     const token = context.req.param("token");
-    let checkout = publicCheckout(dependencies, token);
-    captureCheckoutAuditContext(dependencies, token);
-    const orderId = dependencies.orders.publicCheckoutOrderId(token);
+    const { orderId, alipayAccountId, checkout: beforeCheck } = publicCheckout(dependencies, token);
+    let checkout = beforeCheck;
     let verification = dependencies.checkoutVerification?.(orderId);
     if (checkout.checkout.status === "OPEN" && checkout.payment.status === "UNPAID") {
-      requirePaymentEntryReady(dependencies, orderId);
+      requirePaymentEntryReady(dependencies, alipayAccountId);
       if (!dependencies.requestCheckoutVerification) throw new HttpApiError(503, "system_not_ready", "暂时无法发起付款核实");
       try { verification = dependencies.requestCheckoutVerification(orderId); }
       catch { throw new HttpApiError(503, "system_not_ready", "付款核实暂时不可用，请稍后重试"); }
-      checkout = publicCheckout(dependencies, token);
+      checkout = publicCheckout(dependencies, token).checkout;
     }
     const pending = checkout.checkout.status === "OPEN" && checkout.payment.status === "UNPAID" && verification && !["COMPLETED", "FAILED"].includes(verification.state);
     if (pending && verification) context.header("retry-after", String(Math.max(1, verification.retry_after_seconds)));
@@ -2435,10 +2462,9 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
         1,
       );
     }
-    const checkout = publicCheckout(dependencies, context.req.param("token"));
-    captureCheckoutAuditContext(dependencies, context.req.param("token"));
-    if (checkout.paymentInstructions !== null) requirePaymentEntryReady(dependencies, dependencies.orders.publicCheckoutOrderId(context.req.param("token")));
-    const verification = dependencies.checkoutVerification?.(dependencies.orders.publicCheckoutOrderId(context.req.param("token")));
+    const { checkout, orderId, alipayAccountId } = publicCheckout(dependencies, context.req.param("token"));
+    if (checkout.paymentInstructions !== null) requirePaymentEntryReady(dependencies, alipayAccountId);
+    const verification = dependencies.checkoutVerification?.(orderId);
     return context.json({ data: { ...serializePublicCheckout(checkout), ...(verification ? {verification} : {}) } });
   });
 
@@ -2451,14 +2477,35 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
       try {
         dependencies.sites.checkOrderAdmission(clientId, dependencies.clock?.() ?? Date.now());
         requirePaymentEntryReady(dependencies);
-        if (dependencies.accountHealth && !site.configuration.collection?.accounts.some(account => dependencies.accountHealth!(account.account_id).collectionReady)) {
-          throw new HttpApiError(503, "alipay_accounts_unavailable", "这个网站的收款账号当前都不可用。");
+        if (dependencies.accountHealth) {
+          const healthById = dependencies.accountHealthMap?.();
+          const anyAccountReady = site.configuration.collection?.accounts.some((account) =>
+            healthById
+              ? Boolean(healthById.get(account.account_id)?.collectionReady)
+              : dependencies.accountHealth!(account.account_id).collectionReady,
+          );
+          if (!anyAccountReady) {
+            throw new HttpApiError(503, "alipay_accounts_unavailable", "这个网站的收款账号当前都不可用。");
+          }
         }
       } catch (error) {
         if (error instanceof SiteError || error instanceof HttpApiError) code = error.code;
         else throw error;
       }
-      return context.json({ data: { status: code === null ? "ready" : "not_ready", code, client_id: site.apiClientId, site_id: site.clientId, accepting_orders: site.configuration.accepting_orders, notifications_enabled: site.configuration.notifications_enabled } });
+      return context.json({
+        data: {
+          status: code === null ? "ready" : "not_ready",
+          code,
+          client_id: site.apiClientId,
+          site_id: site.clientId,
+          accepting_orders: site.configuration.accepting_orders,
+          notifications_enabled: Boolean(
+            site.configuration.notifications_enabled &&
+              site.configuration.notification_origin &&
+              site.secrets.webhook_secret,
+          ),
+        },
+      });
     }
     return context.json({ data: await systemStatus(dependencies) });
   });
@@ -2502,17 +2549,30 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
   );
 
   app.onError((error, context) => {
+    if (error instanceof DatabaseLeaseUnavailable) {
+      context.header("retry-after", "5");
+      return errorResponse(context, 503, "system_not_ready", "收款系统暂未就绪，请稍后重试");
+    }
     if (error instanceof BackupDownloadError) return errorResponse(context, error.status, error.code, error.message);
     if (error instanceof MaintenanceError) return errorResponse(context, error.status, error.code, error.message);
-    if (error instanceof SelfUpdateError) return errorResponse(context, error.status, error.code, error.message);
-    if (error instanceof HistoryArchiveError) return errorResponse(context,
-      error.code === "archive_deleted" ? 410 : error.code === "archive_changed" || error.code === "archive_empty" || error.code === "archive_delete_pending" ? 409 : 404,
-      error.code, error.message);
     if (error instanceof EpayError) {
       return errorResponse(context, error.code === "epay_revision_conflict" ? 409 : 422, error.code, error.message);
     }
     if (error instanceof AlipayAccountError) {
       return errorResponse(context, error.code === "alipay_account_not_found" ? 404 : 409, error.code, error.message);
+    }
+    if (error instanceof CheckoutThemeError) {
+      const codeMap = {
+        theme_not_found: [404, "checkout_theme_not_found"],
+        theme_revision_conflict: [409, "checkout_theme_revision_conflict"],
+        theme_limit_exceeded: [409, "checkout_theme_limit_exceeded"],
+        asset_owner_not_found: [404, "checkout_asset_owner_not_found"],
+        asset_not_found: [404, "checkout_asset_not_found"],
+        asset_invalid: [422, "checkout_asset_invalid"],
+        asset_version_conflict: [409, "checkout_asset_version_conflict"],
+      } as const;
+      const [status, code] = codeMap[error.code];
+      return errorResponse(context, status, code, error.message);
     }
     if (error instanceof SiteError) {
       if (error.retryAfterSeconds !== undefined) context.header("retry-after", String(error.retryAfterSeconds));
@@ -2532,12 +2592,16 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     if (error instanceof SettingsFieldError) {
       return errorResponse(context, 422, "settings_validation_failed", error.hint, { [error.field]: error.hint });
     }
+    if (error instanceof SearchBusyError) {
+      context.header("retry-after", "1");
+      return errorResponse(context, 429, "api_rate_limited", "搜索繁忙，请稍后重试");
+    }
     if (error instanceof ListQueryError) return errorResponse(context, 422, "validation_failed", error.message);
     if (error instanceof HttpApiError) {
       if (error.retryAfterSeconds !== undefined) {
         context.header("retry-after", String(error.retryAfterSeconds));
       }
-      return errorResponse(context, error.status, error.code, error.message);
+      return errorResponse(context, error.status, error.code, error.message, error.fields);
     }
     if (error instanceof IdentityError) {
       if (error.retryAfterSeconds !== undefined) {
@@ -2628,9 +2692,8 @@ function requireFinancialWrite(
   };
 }
 
-function publicCheckoutHelp(dependencies: AppDependencies): string | null {
-  try { return dependencies.settings?.display().checkoutHelpUrl ?? null; }
-  catch { return null; }
+function publicCheckoutHelp(): string | null {
+  return null;
 }
 
 function publicSystemName(dependencies: AppDependencies): string {
@@ -2649,14 +2712,8 @@ function publicCheckoutNotFoundDetail(dependencies: AppDependencies): string | n
   }
 }
 
-function checkoutProductNameVisible(dependencies: AppDependencies): boolean {
-  try {
-    return dependencies.settings?.display().checkoutShowProductName ?? true;
-  } catch {
-    // Keep recoverable error pages renderable if configuration storage also fails.
-    // Hiding the optional label is safer than undoing an administrator's choice.
-    return false;
-  }
+function checkoutProductNameVisible(): boolean {
+  return false;
 }
 
 function requireSettingsService(dependencies: AppDependencies): RuntimeSettingsService {
@@ -2664,6 +2721,16 @@ function requireSettingsService(dependencies: AppDependencies): RuntimeSettingsS
     throw new HttpApiError(503, "settings_unavailable", "运行配置服务不可用");
   }
   return dependencies.settings;
+}
+
+function expectedAssetVersion(context: Context<AppEnvironment>): string | null {
+  const versions = context.req.queries("expected_version");
+  const version = versions?.length === 1 ? versions[0] : undefined;
+  if (version === "none") return null;
+  if (!isCheckoutAssetVersion(version)) {
+    throw new HttpApiError(422, "validation_failed", "请重新载入素材，核对版本后再操作。");
+  }
+  return version;
 }
 
 function settingsAuditContext(
@@ -2754,23 +2821,48 @@ function requireApiClient(
   dependencies: AppDependencies,
   maximumBodyBytes: number,
   failureAuditLimiter: ApiFailureAuditLimiter,
+  preAuthBudget: PublicCheckoutRateLimiter,
+  clientBudget: PublicCheckoutRateLimiter,
+  options?: { readonly requireDatabaseReady?: boolean },
 ): MiddlewareHandler<AppEnvironment> {
   return async (context, next) => {
-    const scopedAuthentication = dependencies.sites ? readApiAuthentication(context) : null;
-    const credential = dependencies.sites ? dependencies.sites.credential(scopedAuthentication!.clientId) : dependencies.settings?.apiCredential() ?? null;
-    if (credential === null) {
-      if (dependencies.sites) throw new HttpApiError(401, "api_authentication_failed", "API 认证失败");
+    if (!dependencies.sites) {
       throw new HttpApiError(503, "system_not_configured", "收款系统尚未完成配置");
     }
-    const authentication = scopedAuthentication ?? readApiAuthentication(context);
-    const publicClientId = "apiClientId" in credential ? credential.apiClientId : credential.clientId;
-    const client = authentication.clientId === publicClientId ? credential : undefined;
-    if (!client) throw new HttpApiError(401, "api_authentication_failed", "API 认证失败");
+    const sourceAddress = remoteAddress(context, dependencies.config.trustedProxy);
+    if (!preAuthBudget.take(sourceAddress)) {
+      throw new HttpApiError(429, "api_rate_limited", "API 请求过于频繁，请稍后重试", 1);
+    }
+    const authentication = readApiAuthentication(context);
+    const declaredLength = parseContentLength(context.req.header("content-length"));
+    if (declaredLength !== undefined && declaredLength > maximumBodyBytes) {
+      throw new HttpApiError(413, "request_body_too_large", "请求体超过允许大小");
+    }
     const body = await readBodyLimited(context, maximumBodyBytes);
+    const nowMs = dependencies.apiClock?.() ?? Date.now();
+    const verifiedAt = new Date(nowMs);
+    try {
+      validateApiClientId(authentication.clientId);
+    } catch {
+      throw new HttpApiError(401, "api_authentication_failed", "API 认证失败");
+    }
+    let credential: ReturnType<SiteStore["credential"]>;
+    try {
+      credential = dependencies.sites.credential(authentication.clientId);
+    } catch (error) {
+      if (!dependencies.database.probeHealth().ok) {
+        throw new HttpApiError(503, "system_not_ready", "收款系统当前未就绪", 5);
+      }
+      throw error;
+    }
+    if (credential === null) {
+      throw new HttpApiError(401, "api_authentication_failed", "API 认证失败");
+    }
+    const client = authentication.clientId === credential.apiClientId ? credential : undefined;
+    if (!client) throw new HttpApiError(401, "api_authentication_failed", "API 认证失败");
     context.set("apiRawBody", body);
 
     let verified;
-    const verifiedAt = new Date();
     try {
       verified = verifyApiRequestSignature({
         secret: Buffer.from(credential.secret, "base64url"),
@@ -2780,41 +2872,59 @@ function requireApiClient(
         authentication,
         now: verifiedAt,
       });
-    } catch {
+    } catch (error) {
+      const errorCode = error instanceof ApiSignatureError ? error.code : "INVALID_SIGNATURE";
       auditApiFailure(
         dependencies.identity,
         failureAuditLimiter,
-        authentication.clientId,
+        client.clientId,
         "signature_invalid",
         context.get("requestId"),
+        nowMs,
+        errorCode,
       );
       throw new HttpApiError(401, "api_authentication_failed", "API 认证失败");
     }
 
-    let nonceAccepted: boolean;
+    if (!clientBudget.take(client.clientId)) {
+      throw new HttpApiError(429, "api_rate_limited", "API 请求过于频繁，请稍后重试", 1);
+    }
+    if (options?.requireDatabaseReady) {
+      requirePaymentDatabaseReady(dependencies);
+    }
+
+    let nonceOutcome: "accepted" | "replayed" | "credential_mismatch";
     try {
-      nonceAccepted = dependencies.identity.consumeApiNonce(
+      nonceOutcome = dependencies.identity.consumeApiNonceWithStatus(
         client.clientId,
         verified.nonce,
         verified.timestamp,
         client.keyVersion,
         client.secretFingerprint,
-        verifiedAt.getTime(),
+        nowMs,
         dependencies.sites ? authentication.clientId : undefined,
       );
     } catch (error) {
       if (error instanceof IdentityError && error.code === "api_client_invalid") {
         throw new HttpApiError(401, "api_authentication_failed", "API 认证失败");
       }
+      if (!dependencies.database.probeHealth().ok) {
+        throw new HttpApiError(503, "system_not_ready", "收款系统当前未就绪", 5);
+      }
       throw error;
     }
-    if (!nonceAccepted) {
+    if (nonceOutcome === "credential_mismatch") {
+      throw new HttpApiError(401, "api_authentication_failed", "API 认证失败");
+    }
+    if (nonceOutcome === "replayed") {
       auditApiFailure(
         dependencies.identity,
         failureAuditLimiter,
         client.clientId,
         "nonce_replayed",
         context.get("requestId"),
+        nowMs,
+        "NONCE_REPLAYED",
       );
       throw new HttpApiError(409, "api_nonce_replayed", "请求 nonce 已被使用");
     }
@@ -2834,17 +2944,21 @@ function auditApiFailure(
   clientId: string,
   reason: "signature_invalid" | "nonce_replayed",
   requestId: string,
+  now: number,
+  errorCode: string,
 ): void {
-  const decision = limiter.record(`${clientId}\0${reason}`, Date.now());
+  const decision = limiter.record(`${clientId}\0${reason}`, now);
   if (!decision.audit) return;
   try {
     identity.auditApi({
       clientId,
+      siteId: clientId,
       action: "api.authentication",
       outcome: "FAILURE",
       requestId,
       details: {
         reason,
+        error_code: errorCode,
         suppressed_since_previous: decision.suppressed,
       },
     });
@@ -2862,15 +2976,32 @@ function auditApiFailure(
 
 class ApiFailureAuditLimiter {
   static readonly WINDOW_MS = 60_000;
+  static readonly MAX_BUCKETS = 1024;
   readonly #buckets = new Map<string, { windowStartedAt: number; count: number }>();
 
   record(key: string, now: number): { readonly audit: boolean; readonly suppressed: number } {
     const previous = this.#buckets.get(key);
+    if (this.#buckets.size >= 256) {
+      for (const [entryKey, entry] of this.#buckets) {
+        if (
+          entryKey !== key &&
+          (now < entry.windowStartedAt || now - entry.windowStartedAt >= ApiFailureAuditLimiter.WINDOW_MS)
+        ) {
+          this.#buckets.delete(entryKey);
+        }
+      }
+    }
     if (
       !previous ||
       now < previous.windowStartedAt ||
       now - previous.windowStartedAt >= ApiFailureAuditLimiter.WINDOW_MS
     ) {
+      if (previous) {
+        this.#buckets.delete(key);
+      } else if (this.#buckets.size >= ApiFailureAuditLimiter.MAX_BUCKETS) {
+        const oldest = this.#buckets.keys().next().value;
+        if (oldest !== undefined) this.#buckets.delete(oldest);
+      }
       this.#buckets.set(key, { windowStartedAt: now, count: 1 });
       return { audit: true, suppressed: Math.max(0, (previous?.count ?? 1) - 1) };
     }
@@ -2919,31 +3050,19 @@ async function readJson<T>(
   schema: z.ZodType<T>,
   maximumBytes: number,
 ): Promise<T> {
-  return (await readJsonWithRaw(context, schema, maximumBytes)).data;
-}
-
-async function readJsonWithRaw<T>(
-  context: Context<AppEnvironment>,
-  schema: z.ZodType<T>,
-  maximumBytes: number,
-): Promise<{ readonly data: T; readonly raw: unknown }> {
   const bytes = await readBodyLimited(context, maximumBytes);
-  const { data: parsed, raw } = parseJsonBytesWithRaw(bytes, schema);
+  const parsed = parseJsonBytes(bytes, schema);
   const clientId = context.get("adminSiteId");
   if (clientId && parsed && typeof parsed === "object") {
-    if ("api_client_id" in parsed) throw new HttpApiError(422, "validation_failed", "网站身份只能由路径指定");
+    if ("api_client_id" in parsed || "api_client_ids" in parsed) throw new HttpApiError(422, "validation_failed", "网站身份只能由路径指定");
     if ([orderExportSchema, testPaymentRequestSchema, ignoreAllWorkItemsSchema, ignoreSelectedWorkItemsSchema].some(candidate => candidate as z.ZodType === schema)) {
-      return { data: { ...parsed, api_client_id: clientId }, raw };
+      return { ...parsed, api_client_id: clientId };
     }
   }
-  return { data: parsed, raw };
+  return parsed;
 }
 
 function parseJsonBytes<T>(bytes: Uint8Array, schema: z.ZodType<T>): T {
-  return parseJsonBytesWithRaw(bytes, schema).data;
-}
-
-function parseJsonBytesWithRaw<T>(bytes: Uint8Array, schema: z.ZodType<T>): { readonly data: T; readonly raw: unknown } {
   let value: unknown;
   try {
     value = parseStrictJson(bytes);
@@ -2955,11 +3074,7 @@ function parseJsonBytesWithRaw<T>(bytes: Uint8Array, schema: z.ZodType<T>): { re
   }
   const parsed = schema.safeParse(value);
   if (!parsed.success) {
-    if ((schema as z.ZodType) === collectionSettingsInputSchema || (schema as z.ZodType) === collectionCodeInputSchema) {
-      const issue = parsed.error.issues.find((item) => item.path[0] === "code_payload");
-      if (issue) throw new SettingsFieldError("code_payload", "请上传支付宝收款码，或粘贴 qr.alipay.com 开头的完整收款链接（最多 2331 字节）。");
-    }
-    if ((schema as z.ZodType) === providerSettingsInputSchema || (schema as z.ZodType) === collectionPolicyInputSchema) {
+    if ((schema as z.ZodType) === collectionPolicyInputSchema) {
       const timingHints = {
         scan_interval_seconds: "常规查账间隔须为 5～3600 秒的整数。",
         active_scan_interval_seconds: "活跃查账间隔须为 5～3600 秒的整数，且不能大于常规查账间隔。",
@@ -2978,9 +3093,18 @@ function parseJsonBytesWithRaw<T>(bytes: Uint8Array, schema: z.ZodType<T>): { re
       const issue = parsed.error.issues[0];
       if (issue?.path.length) throw new SettingsFieldError(issue.path.join("."), issue.message);
     }
+    if ((schema as z.ZodType) === createOrderRequestSchema) {
+      const fields: Record<string, string> = {};
+      for (const issue of parsed.error.issues) {
+        const key = issue.path.length > 0 ? issue.path.join(".") : "_root";
+        if (!(key in fields)) fields[key] = issue.message;
+        if (Object.keys(fields).length >= 20) break;
+      }
+      throw new HttpApiError(422, "validation_failed", "请求字段校验失败", undefined, fields);
+    }
     throw new HttpApiError(422, "validation_failed", "请求字段校验失败");
   }
-  return { data: parsed.data, raw: value };
+  return parsed.data;
 }
 
 async function readBodyLimited(
@@ -3173,17 +3297,21 @@ function currentReconciliationHealth(
 function currentRuntimeStatus(dependencies: AppDependencies): PaymentRuntimeStatus {
   if (dependencies.runtimeStatus) return dependencies.runtimeStatus();
   const snapshot = dependencies.settings?.instanceSnapshot();
+  const accounts = dependencies.alipayAccounts?.store().snapshots()
+    ?? dependencies.settings?.accountService()?.store().snapshots()
+    ?? [];
+  const primaryAccount =
+    accounts.find(account => account.enabled && account.configured && isProductionProvider(account.provider))
+    ?? accounts.find(account => isProductionProvider(account.provider))
+    ?? null;
+  const provider = primaryAccount?.provider ?? null;
   return {
-    configured: snapshot !== undefined &&
-      snapshot.collection !== null && collectionCodeError(snapshot.collection.codePayload) === null &&
-      isProductionProvider(snapshot.provider) &&
-      snapshot.activeProviderAccountKey !== null,
+    configured: accounts.some(account => account.environment === "PRODUCTION" && account.configured && account.enabled && isProductionProvider(account.provider)),
     transitioning: false,
     paymentRevision: snapshot?.paymentRevision ?? 0,
-    activeProviderAccountKey: isProductionProvider(snapshot?.provider) ? snapshot.activeProviderAccountKey : null,
-    scanIntervalMilliseconds: snapshot?.provider?.scanIntervalMilliseconds ?? null,
-    maximumSuccessAgeMilliseconds:
-      snapshot?.provider?.maximumSuccessAgeMilliseconds ?? null,
+    activeProviderAccountKey: primaryAccount?.providerAccountKey ?? null,
+    scanIntervalMilliseconds: provider?.scanIntervalMilliseconds ?? null,
+    maximumSuccessAgeMilliseconds: provider?.maximumSuccessAgeMilliseconds ?? null,
   };
 }
 
@@ -3194,9 +3322,59 @@ interface OperationalSummaries {
   readonly unavailable: boolean;
 }
 
+function recordDeduplicatedAdminAudit(
+  dependencies: AppDependencies,
+  context: Context<AppEnvironment>,
+  input: {
+    readonly actorId: string;
+    readonly action: string;
+    readonly subjectType: string;
+    readonly subjectId: string;
+    readonly dedupeSql: string;
+    readonly dedupeKey: string;
+    readonly failureEvent: string;
+    readonly details: Record<string, unknown>;
+  },
+): void {
+  try {
+    dependencies.database.write((connection) => {
+      if (connection.prepare(input.dedupeSql).get(input.dedupeKey)) return;
+      appendAuditEvent(connection, {
+        occurredAt: dependencies.clock?.() ?? Date.now(),
+        actorType: "ADMIN",
+        actorId: input.actorId,
+        action: input.action,
+        outcome: "SUCCESS",
+        subjectType: input.subjectType,
+        subjectId: input.subjectId,
+        requestId: context.get("requestId"),
+        context: { siteId: null, siteName: null },
+        details: input.details,
+      });
+    });
+  } catch (error) {
+    console.error(JSON.stringify({
+      level: "error",
+      event: input.failureEvent,
+      request_id: context.get("requestId"),
+      error_type: error instanceof Error ? error.name : "unknown_error",
+    }));
+    dependencies.activity?.record({
+      action: input.action,
+      sourceType: "HTTP",
+      actorType: "ADMIN",
+      actorId: input.actorId,
+      subjectType: input.subjectType,
+      subjectId: input.subjectId,
+      details: input.details,
+    });
+  }
+}
+
 function operationalSummaries(
   dependencies: AppDependencies,
   databaseReady: boolean,
+  includeWorkItems = true,
 ): OperationalSummaries {
   if (!databaseReady) {
     return { conflicts: null, exceptions: null, workItems: null, unavailable: false };
@@ -3224,28 +3402,79 @@ function operationalSummaries(
     }
   }
   let workItems: AdminWorkItemSummary | null = null;
-  try {
-    workItems = adminWorkItemSummary(dependencies.database);
-  } catch {
-    unavailable = true;
+  if (includeWorkItems) {
+    try {
+      workItems = adminWorkItemSummary(dependencies.database);
+    } catch {
+      unavailable = true;
+    }
   }
   return { conflicts, exceptions, workItems, unavailable };
 }
 
-function serializeAlipayAccount(account: AlipayAccountView, dependencies: AppDependencies) {
-  const health = dependencies.accountHealth?.(account.id);
+function serializeAlipayAccount(
+  account: AlipayAccountView,
+  dependencies: AppDependencies,
+  healthById?: ReadonlyMap<string, { state: string; lastSuccessAt: number | null; lastErrorCode: string | null; collectionReady: boolean }>,
+) {
+  const health = healthById?.get(account.id) ?? dependencies.accountHealth?.(account.id);
   return { ...account, ...(health ? { health: { state: health.state, last_success_at: nullableIsoTime(health.lastSuccessAt), last_error_code: health.lastErrorCode, collection_ready: health.collectionReady }, manual_scan: dependencies.ledgerManualScan?.(account.id) } : {}) };
+}
+
+function readUnpaidOrdersCount(database: AppDatabase, databaseOk: boolean, now: number): number | undefined {
+  if (!databaseOk) return undefined;
+  try {
+    return database.read((connection) => {
+      const row = connection
+        .prepare(
+          "SELECT COUNT(*) AS count FROM payment_orders WHERE payment_status = 'UNPAID' AND checkout_status = 'OPEN' AND +expires_at > ?",
+        )
+        .get(now) as { count: bigint | number } | undefined;
+      return row ? Number(row.count) : 0;
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 async function systemStatus(dependencies: AppDependencies, administrator = false) {
   const database = dependencies.database.health();
+  if (database.ok) {
+    try {
+      await warmWorkItemsIndex(dependencies.database);
+    } catch {
+      // Operational summaries report database unavailability if the connection closes mid-warmup.
+    }
+  }
+  // Warming yields between slices. Capture all live counts after the last yield.
   const runtime = currentRuntimeStatus(dependencies);
   const ledger = currentLedgerHealth(dependencies);
   const reconciliation = currentReconciliationHealth(dependencies);
   const webhook = dependencies.webhookHealth?.() ?? disabledWebhookHealth;
-  const collection = collectionFreshness(dependencies, ledger);
+  const accountHealthById = dependencies.accountHealthMap?.();
+  const collection = collectionFreshness(dependencies, ledger, accountHealthById);
   const confirmation = confirmationFreshness(dependencies, reconciliation);
   const operations = operationalSummaries(dependencies, database.ok);
+  const unpaidOrders = readUnpaidOrdersCount(
+    dependencies.database,
+    database.ok,
+    dependencies.clock?.() ?? Date.now(),
+  );
+  const webhookStatusCounts =
+    database.ok &&
+    webhook.enabled &&
+    dependencies.webhookStore &&
+    (webhook.queuedDeliveries === undefined ||
+      webhook.leasedDeliveries === undefined ||
+      webhook.retryWaitDeliveries === undefined)
+      ? (() => {
+          try {
+            return dependencies.webhookStore!.detailedCounts({ activePendingOnly: true });
+          } catch {
+            return undefined;
+          }
+        })()
+      : undefined;
   // Capture diagnostics with the same synchronous runtime snapshot before awaiting backup I/O.
   const diagnostics = administrator ? ledgerDiagnostics(dependencies, runtime, ledger) : undefined;
   const manualScan = administrator ? currentLedgerManualScan(dependencies, database.ok) : undefined;
@@ -3280,13 +3509,13 @@ async function systemStatus(dependencies: AppDependencies, administrator = false
       conflicts: serializeLedgerConflictSummary(operations.conflicts),
     },
     reconciliation: {
-      ...serializeReconciliationHealth(reconciliation, confirmation),
+      ...serializeReconciliationHealth(reconciliation, confirmation, unpaidOrders),
       exceptions: serializeFinancialExceptionSummary(operations.exceptions),
     },
-    webhook: serializeWebhookHealth(webhook),
+    webhook: serializeWebhookHealth(webhook, webhookStatusCounts),
     work_items: operations.workItems,
     ...(dependencies.settings ? { backup_policy: dependencies.settings.publicView().backup } : {}),
-    ...(administrator && dependencies.alipayAccounts ? { alipay_accounts: dependencies.alipayAccounts.list().map(account => serializeAlipayAccount(account, dependencies)) } : {}),
+    ...(administrator && dependencies.alipayAccounts ? { alipay_accounts: dependencies.alipayAccounts.list().map(account => serializeAlipayAccount(account, dependencies, accountHealthById)) } : {}),
     backup,
   };
 }
@@ -3345,6 +3574,12 @@ function isBackgroundHealthDegraded(health: {
   );
 }
 
+// The old session's short-lived receipt is served by MaintenanceController before this route.
+function authenticatedJob(job: import("../maintenance/model.ts").MaintenanceJob | null) {
+  if (!job?.result?.requires_login) return job;
+  return { ...job, result: { ...job.result, requires_login: false } };
+}
+
 async function currentBackupHealth(dependencies: AppDependencies) {
   if (!dependencies.backupHealth) return disabledBackupHealth;
   try {
@@ -3354,11 +3589,13 @@ async function currentBackupHealth(dependencies: AppDependencies) {
       ? null
       : health.instance_id === applicationInstanceId;
     const ok = health.ok && instanceMatches === true;
+    const backupAvailable = health.backup_available && instanceMatches !== false;
     return Object.freeze({
       enabled: true,
       ...health,
       ok,
       status: ok ? "healthy" as const : "unhealthy" as const,
+      backup_available: backupAvailable,
       instance_matches: instanceMatches,
     });
   } catch {
@@ -3380,12 +3617,15 @@ interface CollectionFreshness {
 function collectionFreshness(
   dependencies: AppDependencies,
   health: RevisionedLedgerHealth,
+  accountHealthById?: ReadonlyMap<string, { state: string; lastSuccessAt: number | null; lastErrorCode: string | null; collectionReady: boolean }>,
 ): CollectionFreshness {
   const runtime = currentRuntimeStatus(dependencies);
   const maximumSuccessAgeMilliseconds = runtime.maximumSuccessAgeMilliseconds;
   if (dependencies.accountHealth && dependencies.alipayAccounts) {
-    const accounts = dependencies.alipayAccounts.list();
-    const ready = accounts.some(account => dependencies.accountHealth!(account.id).collectionReady);
+    const resolvedMap = accountHealthById ?? dependencies.accountHealthMap?.();
+    const ready = resolvedMap
+      ? Array.from(resolvedMap.values()).some(item => item.collectionReady)
+      : dependencies.alipayAccounts.list().some(account => dependencies.accountHealth!(account.id).collectionReady);
     const age = health.lastSuccessAt === null ? null : (dependencies.clock?.() ?? Date.now()) - health.lastSuccessAt;
     return { ready, lastSuccessAgeMilliseconds: age !== null && age >= 0 ? age : null, maximumSuccessAgeMilliseconds };
   }
@@ -3473,15 +3713,15 @@ function confirmationFreshness(
   };
 }
 
-function requirePaymentEntryReady(dependencies: AppDependencies, orderId?: string): void {
+function requirePaymentEntryReady(dependencies: AppDependencies, alipayAccountId?: string): void {
   requirePaymentDatabaseReady(dependencies);
   requirePaymentBackgroundReady(dependencies);
-  if (orderId && dependencies.accountHealth) {
-    const order = dependencies.orders.adminGet(orderId);
-    const health = dependencies.accountHealth(order.alipayAccountId);
+  if (alipayAccountId && dependencies.accountHealth) {
+    const health = dependencies.accountHealth(alipayAccountId);
     const age = health.lastSuccessAt === null ? Infinity : (dependencies.clock?.() ?? Date.now()) - health.lastSuccessAt;
     const maximum = currentRuntimeStatus(dependencies).maximumSuccessAgeMilliseconds ?? 0;
-    if (["unconfigured", "transitioning", "stopped"].includes(health.state) || health.lastErrorCode !== null || age < 0 || age > maximum) {
+    const hasBlockingError = health.lastErrorCode !== null && health.lastErrorCode !== "compensation_continuation";
+    if (["unconfigured", "transitioning", "stopped"].includes(health.state) || hasBlockingError || age < 0 || age > maximum) {
       throw new HttpApiError(503, "reconciliation_not_ready", "这笔订单的收款账号暂时无法查账，请稍后重试。", 5);
     }
   }
@@ -3586,10 +3826,8 @@ function orderStatus(code: OrderErrorCode): 404 | 409 | 422 | 503 {
   }
 }
 
-function settingsStatus(code: SettingsError["code"]): 404 | 409 | 422 | 503 {
+function settingsStatus(code: SettingsError["code"]): 409 | 422 | 503 {
   switch (code) {
-    case "secret_not_found":
-      return 404;
     case "provider_application_key_missing":
     case "provider_application_key_verification_failed":
       return 422;
@@ -3664,7 +3902,6 @@ function webhookStoreStatus(
 ): 404 | 409 | 503 {
   switch (code) {
     case "webhook_delivery_not_found":
-    case "webhook_event_not_found":
       return 404;
     case "webhook_operation_conflict":
     case "webhook_delivery_state_conflict":
@@ -3686,8 +3923,6 @@ function webhookStoreMessage(error: WebhookStoreError): string {
   switch (error.code) {
     case "webhook_delivery_not_found":
       return "通知投递不存在";
-    case "webhook_event_not_found":
-      return "通知事件不存在";
     case "webhook_operation_conflict":
       return "重新发送的操作编号已用于不同的通知请求";
     case "webhook_delivery_state_conflict":
@@ -3713,6 +3948,7 @@ function requireResourceId(value: string, code: HttpErrorCode, message: string):
 
 function readAdminWorkItemPageQuery(context: Context<AppEnvironment>): {
   readonly apiClientId?: string;
+  readonly apiClientIds?: readonly string[];
   readonly query: ListQuery<WorkItemSort>;
   readonly type: AdminWorkItemType; readonly visibility: AdminWorkItemVisibility; readonly limit: number; readonly cursor: AdminWorkItemCursor | null;
 } {
@@ -3722,8 +3958,9 @@ function readAdminWorkItemPageQuery(context: Context<AppEnvironment>): {
       throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
     }
   }
-  const apiClientId = values.get("api_client_id");
-  if (apiClientId !== null && !siteClientIdSchema.safeParse(apiClientId).success) throw new HttpApiError(422, "validation_failed", "网站筛选无效");
+  const rawApiClientId = values.get("api_client_id");
+  const apiClientIds = rawApiClientId === null ? undefined : parseSiteClientIdFilter(rawApiClientId);
+  if (rawApiClientId !== null && !apiClientIds) throw new HttpApiError(422, "validation_failed", "网站筛选无效");
   const type = values.get("type") ?? "ALL";
   const visibility = values.get("visibility") ?? "ACTIVE";
   const limitText = values.get("limit") ?? "100";
@@ -3734,40 +3971,30 @@ function readAdminWorkItemPageQuery(context: Context<AppEnvironment>): {
   const query = readListQuery(values, WORK_ITEM_SORT_FIELDS, visibility === "IGNORED" ? "ignored_at" : "actionable_at", "desc");
   if (query.sortBy === "ignored_at" && visibility !== "IGNORED") throw new ListQueryError("忽略时间仅能用于已忽略视图");
   if (query.sortBy === "priority" && visibility !== "ACTIVE") throw new ListQueryError("优先级排序仅能用于待处理视图");
-  return { ...(apiClientId ? { apiClientId } : {}), query, type: type as AdminWorkItemType, visibility: visibility as AdminWorkItemVisibility, limit: Number(limitText),
-    cursor: values.has("cursor") ? decodeAdminWorkItemCursor(values.get("cursor")!, type as AdminWorkItemType, visibility as AdminWorkItemVisibility, query, apiClientId ?? undefined) : null };
+  return {
+    ...(apiClientIds && apiClientIds.length === 1 ? { apiClientId: apiClientIds[0]! } : {}),
+    ...(apiClientIds && apiClientIds.length > 0 ? { apiClientIds } : {}),
+    query,
+    type: type as AdminWorkItemType,
+    visibility: visibility as AdminWorkItemVisibility,
+    limit: Number(limitText),
+    cursor: values.has("cursor") ? decodeAdminWorkItemCursor(values.get("cursor")!, type as AdminWorkItemType, visibility as AdminWorkItemVisibility, query, apiClientIds ?? undefined) : null,
+  };
 }
 
-function encodeAdminWorkItemCursor(cursor: AdminWorkItemCursor | null, type: AdminWorkItemType, visibility: AdminWorkItemVisibility, query: ListQuery<WorkItemSort>, apiClientId?: string): string | null {
-  return encodeListCursor("work-items", [query, type, visibility, apiClientId ?? null], cursor ? cursor.position ?? {value: cursor.actionableAt, keys: [cursor.kind, cursor.itemId]} : null);
+function encodeAdminWorkItemCursor(cursor: AdminWorkItemCursor | null, type: AdminWorkItemType, visibility: AdminWorkItemVisibility, query: ListQuery<WorkItemSort>, apiClientIds?: readonly string[]): string | null {
+  return encodeListCursor("work-items", [query, type, visibility, canonicalSiteFilterScope(apiClientIds)], cursor ? cursor.position ?? {value: cursor.actionableAt, keys: [cursor.kind, cursor.itemId]} : null);
 }
 
-function decodeAdminWorkItemCursor(value: string, expectedType: AdminWorkItemType, visibility: AdminWorkItemVisibility, query: ListQuery<WorkItemSort>, apiClientId?: string): AdminWorkItemCursor {
+function decodeAdminWorkItemCursor(value: string, expectedType: AdminWorkItemType, visibility: AdminWorkItemVisibility, query: ListQuery<WorkItemSort>, apiClientIds?: readonly string[]): AdminWorkItemCursor {
   const priority = query.sortBy === "priority";
-  const position = decodeListCursor(value, "work-items", [query, expectedType, visibility, apiClientId ?? null], "number", priority ? 3 : 2);
-  if (position) {
-    const offset = priority ? 1 : 0;
-    const kind = position.keys[offset] as AdminWorkItemKind;
-    const itemId = position.keys[offset + 1]!;
-    if (position.value === null || (priority && !["0", "1"].includes(position.keys[0]!)) || !["FINANCIAL_EXCEPTION", "LEDGER_CONFLICT", "NOTIFICATION_FAILURE"].includes(kind) || (expectedType !== "ALL" && expectedType !== kind) || !ORDER_ID_PATTERN.test(itemId)) throw new ListQueryError("分页游标无效");
-    return {actionableAt: position.value as number, kind, itemId, position};
-  }
-  if (apiClientId || !isDefaultQuery(query, visibility === "IGNORED" ? "ignored_at" : "actionable_at", "desc")) throw new ListQueryError("旧游标仅能用于默认查询");
-  const invalid = () => new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  if (!/^[A-Za-z0-9_-]{1,256}$/.test(value)) throw invalid();
-  const decoded = Buffer.from(value, "base64url");
-  if (decoded.toString("base64url") !== value || decoded.some((byte) => byte > 0x7f)) throw invalid();
-  const parts = decoded.toString("ascii").split("\n");
-  // Old cursors identify the ACTIVE view only; all new cursors bind both filters.
-  if (parts[0] === "perpay:admin-work-items:v1" && parts.length === 5 && visibility === "ACTIVE") {
-    parts[0] = "perpay:admin-work-items:v2"; parts.splice(2, 0, "ACTIVE");
-  }
-  const time = Number(parts[3]);
-  if (parts.length !== 6 || parts[0] !== "perpay:admin-work-items:v2" || parts[1] !== expectedType || parts[2] !== visibility ||
-    !/^(0|[1-9][0-9]*)$/.test(parts[3] ?? "") || !Number.isSafeInteger(time) || time < 0 ||
-    !["FINANCIAL_EXCEPTION", "LEDGER_CONFLICT", "NOTIFICATION_FAILURE"].includes(parts[4] ?? "") ||
-    (expectedType !== "ALL" && expectedType !== parts[4]) || !ORDER_ID_PATTERN.test(parts[5] ?? "")) throw invalid();
-  return { actionableAt: time, kind: parts[4] as AdminWorkItemKind, itemId: parts[5]! };
+  const position = decodeListCursor(value, "work-items", [query, expectedType, visibility, canonicalSiteFilterScope(apiClientIds)], "number", priority ? 3 : 2);
+  if (!position) throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
+  const offset = priority ? 1 : 0;
+  const kind = position.keys[offset] as AdminWorkItemKind;
+  const itemId = position.keys[offset + 1]!;
+  if (position.value === null || (priority && !["0", "1"].includes(position.keys[0]!)) || !["FINANCIAL_EXCEPTION", "LEDGER_CONFLICT", "NOTIFICATION_FAILURE"].includes(kind) || (expectedType !== "ALL" && expectedType !== kind) || !ORDER_ID_PATTERN.test(itemId)) throw new ListQueryError("分页游标无效");
+  return {actionableAt: position.value as number, kind, itemId, position};
 }
 
 function readAdminOrderPageQuery(context: Context<AppEnvironment>): {
@@ -3816,13 +4043,18 @@ function readAdminOrderPageQuery(context: Context<AppEnvironment>): {
   ) {
     throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
   }
-  const clientIds = values.getAll("api_client_id");
-  if (clientIds.length > 1 || (clientIds.length === 1 && !siteClientIdSchema.safeParse(clientIds[0]).success)) throw new HttpApiError(422, "validation_failed", "网站筛选无效。");
+  const rawClientIds = values.getAll("api_client_id");
+  const parsedClientIds = rawClientIds.length === 1 ? parseSiteClientIdFilter(rawClientIds[0]!) : null;
+  if (rawClientIds.length > 1 || (rawClientIds.length === 1 && !parsedClientIds)) throw new HttpApiError(422, "validation_failed", "网站筛选无效。");
   const accountIds = values.getAll("alipay_account_id");
   if (accountIds.length > 1 || (accountIds.length === 1 && !alipayAccountIdSchema.safeParse(accountIds[0]).success)) throw new HttpApiError(422, "validation_failed", "收款账号筛选无效。");
   const filters: AdminOrderFilters = {
     ...(accountIds[0] ? { alipayAccountId: accountIds[0] } : {}),
-    ...(clientIds[0] ? { apiClientId: clientIds[0] } : {}),
+    ...(parsedClientIds && parsedClientIds.length === 1
+      ? { apiClientId: parsedClientIds[0]! }
+      : parsedClientIds && parsedClientIds.length > 1
+        ? { apiClientIds: parsedClientIds }
+        : {}),
     checkoutStatus: checkoutStatus === null ? null : checkoutStatus.data,
     paymentStatus: paymentStatus === null ? null : paymentStatus.data,
   };
@@ -3850,31 +4082,9 @@ function decodeAdminOrderCursor(
   query: ListQuery<OrderSort>,
 ): AdminOrderCursor {
   const position = decodeListCursor(value, "orders", [query, expectedFilters], "number");
-  if (position) {
-    if (!ORDER_ID_PATTERN.test(position.keys[0]!) || (position.value === null && query.sortBy !== "received_amount_cents")) throw new ListQueryError("分页游标无效");
-    return {createdAt: query.sortBy === "created_at" ? position.value as number : 0, orderId: position.keys[0]!, position};
-  }
-  if (expectedFilters.apiClientId || expectedFilters.alipayAccountId || !isDefaultQuery(query, "created_at", "desc")) throw new ListQueryError("旧游标仅能用于未按网站或账号筛选的默认查询");
-  if (!/^[A-Za-z0-9_-]{1,256}$/.test(value)) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  const decoded = Buffer.from(value, "base64url");
-  if (decoded.toString("base64url") !== value || decoded.some((byte) => byte > 0x7f)) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  const match =
-    /^perpay:admin-orders:v1\n(\*|OPEN|EXPIRED|CLOSED)\n(\*|UNPAID|CONFIRMED|DISPUTED)\n(0|[1-9][0-9]*)\n([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/
-      .exec(decoded.toString("ascii"));
-  const createdAt = Number(match?.[3]);
-  if (
-    !match ||
-    !Number.isSafeInteger(createdAt) ||
-    match[1] !== (expectedFilters.checkoutStatus ?? "*") ||
-    match[2] !== (expectedFilters.paymentStatus ?? "*")
-  ) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  return { createdAt, orderId: match[4]! };
+  if (!position) throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
+  if (!ORDER_ID_PATTERN.test(position.keys[0]!) || (position.value === null && query.sortBy !== "received_amount_cents")) throw new ListQueryError("分页游标无效");
+  return {createdAt: query.sortBy === "created_at" ? position.value as number : 0, orderId: position.keys[0]!, position};
 }
 
 function readLedgerConflictPageQuery(
@@ -3951,33 +4161,9 @@ function decodeLedgerConflictCursor(
   query: ListQuery<ConflictSort>,
 ): LedgerConflictCursor {
   const position = decodeListCursor(value, "conflicts", [query, expectedStatus, expectedProviderAccountKey], query.sortBy === "external_event_id" ? "string" : "number");
-  if (position) {
-    if (!ORDER_ID_PATTERN.test(position.keys[0]!) || (position.value === null && query.sortBy !== "external_event_id")) throw new ListQueryError("分页游标无效");
-    return {createdAt: query.sortBy === "created_at" ? position.value as number : 0, conflictId: position.keys[0]!, position};
-  }
-  if (!isDefaultQuery(query, "created_at", "asc")) throw new ListQueryError("旧游标仅能用于默认查询");
-  if (expectedProviderAccountKey === null) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  if (!/^[A-Za-z0-9_-]{1,512}$/.test(value)) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  const decoded = Buffer.from(value, "base64url");
-  if (decoded.toString("base64url") !== value || decoded.some((byte) => byte > 0x7f)) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  const match = /^perpay:ledger-conflicts:v2\n([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\n(OPEN|RESOLVED|IGNORED|ALL)\n(0|[1-9][0-9]*)\n([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/
-    .exec(decoded.toString("ascii"));
-  const createdAt = Number(match?.[3]);
-  if (
-    !match ||
-    match[1] !== expectedProviderAccountKey ||
-    match[2] !== expectedStatus ||
-    !Number.isSafeInteger(createdAt)
-  ) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  return { createdAt, conflictId: match[4]! };
+  if (!position) throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
+  if (!ORDER_ID_PATTERN.test(position.keys[0]!) || (position.value === null && query.sortBy !== "external_event_id")) throw new ListQueryError("分页游标无效");
+  return {createdAt: query.sortBy === "created_at" ? position.value as number : 0, conflictId: position.keys[0]!, position};
 }
 
 function readPaymentMatchHistoryPageQuery(context: Context<AppEnvironment>): {
@@ -4031,12 +4217,7 @@ function encodePaymentMatchHistoryCursor(
   status: PaymentMatchStatus,
   query: ListQuery<MatchSort>,
 ): string | null {
-  if (!cursor) return null;
-  if (cursor.position) return encodeListCursor("matches", [query, status], cursor.position);
-  return Buffer.from(
-    `perpay:payment-match-history:v1\n${status}\n${cursor.eventSequence}`,
-    "ascii",
-  ).toString("base64url");
+  return encodeListCursor("matches", [query, status], cursor?.position ?? null);
 }
 
 function decodePaymentMatchHistoryCursor(
@@ -4045,33 +4226,9 @@ function decodePaymentMatchHistoryCursor(
   query: ListQuery<MatchSort>,
 ): PaymentMatchHistoryCursor {
   const position = decodeListCursor(value, "matches", [query, expectedStatus], "number");
-  if (position) {
-    if (position.value === null || !ORDER_ID_PATTERN.test(position.keys[0]!) || (query.sortBy === "event_sequence" && Number(position.value) < 1)) throw new ListQueryError("分页游标无效");
-    return {eventSequence: query.sortBy === "event_sequence" ? position.value as number : 1, position};
-  }
-  if (!isDefaultQuery(query, "event_sequence", "asc")) throw new ListQueryError("旧游标仅能用于默认查询");
-  if (!/^[A-Za-z0-9_-]{1,256}$/.test(value)) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  const decoded = Buffer.from(value, "base64url");
-  if (
-    decoded.toString("base64url") !== value ||
-    decoded.some((byte) => byte > 0x7f)
-  ) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  const match =
-    /^perpay:payment-match-history:v1\n(SETTLED|REVERSED)\n([1-9][0-9]*)$/
-      .exec(decoded.toString("ascii"));
-  const eventSequence = Number(match?.[2]);
-  if (
-    !match ||
-    !Number.isSafeInteger(eventSequence) ||
-    match[1] !== expectedStatus
-  ) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  return { eventSequence };
+  if (!position) throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
+  if (position.value === null || !ORDER_ID_PATTERN.test(position.keys[0]!) || (query.sortBy === "event_sequence" && Number(position.value) < 1)) throw new ListQueryError("分页游标无效");
+  return {eventSequence: query.sortBy === "event_sequence" ? position.value as number : 1, position};
 }
 
 function readExceptionPageQuery(
@@ -4128,32 +4285,9 @@ function decodeExceptionCursor(
   query: ListQuery<ExceptionSort>,
 ): FinancialExceptionCursor {
   const position = decodeListCursor(value, "exceptions", [query, expectedProviderAccountKey], "number");
-  if (position) {
-    if (position.value === null || !ORDER_ID_PATTERN.test(position.keys[0]!)) throw new ListQueryError("分页游标无效");
-    return {createdAt: position.value as number, exceptionId: position.keys[0]!, position};
-  }
-  if (!isDefaultQuery(query, "created_at", "asc")) throw new ListQueryError("旧游标仅能用于默认查询");
-  if (
-    expectedProviderAccountKey === null ||
-    !/^[A-Za-z0-9_-]{1,512}$/.test(value)
-  ) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  const decoded = Buffer.from(value, "base64url");
-  if (decoded.toString("base64url") !== value) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  const match = /^perpay:financial-exceptions:v2\n([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\n(0|[1-9][0-9]*)\n([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/
-    .exec(decoded.toString("ascii"));
-  const createdAt = Number(match?.[2]);
-  if (
-    !match ||
-    match[1] !== expectedProviderAccountKey ||
-    !Number.isSafeInteger(createdAt)
-  ) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  return { createdAt, exceptionId: match[3]! };
+  if (!position) throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
+  if (position.value === null || !ORDER_ID_PATTERN.test(position.keys[0]!)) throw new ListQueryError("分页游标无效");
+  return {createdAt: position.value as number, exceptionId: position.keys[0]!, position};
 }
 
 function requireProviderAccountKey(value: string): string {
@@ -4164,22 +4298,29 @@ function requireProviderAccountKey(value: string): string {
 }
 
 function readWebhookDeliveryPageQuery(context: Context<AppEnvironment>): {
-  readonly clientId: string | null;
+  readonly clientIds: readonly string[];
   readonly limit: number;
   readonly query: ListQuery<DeliverySort>;
   readonly status: WebhookDeliveryStatus | null;
+  readonly latestOnly: boolean;
   readonly cursor: WebhookDeliveryCursor | null;
 } {
   const values = adminQuery(context);
   const query = readListQuery(values, DELIVERY_SORT_FIELDS, "created_at", "asc");
   for (const key of values.keys()) {
-    if (key !== "api_client_id" && key !== "limit" && key !== "status" && key !== "cursor" && key !== "q" && key !== "sort_by" && key !== "sort_order" && key !== "created_from" && key !== "created_to") {
+    if (key !== "api_client_id" && key !== "limit" && key !== "status" && key !== "cursor" && key !== "q" && key !== "sort_by" && key !== "sort_order" && key !== "created_from" && key !== "created_to" && key !== "latest_only") {
       throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
     }
   }
-  const clientIds = values.getAll("api_client_id");
-  if (clientIds.length > 1 || (clientIds[0] !== undefined && !siteClientIdSchema.safeParse(clientIds[0]).success)) throw new HttpApiError(422, "validation_failed", "网站筛选无效");
-  const clientId = clientIds[0] ?? null;
+  const latest = values.getAll("latest_only");
+  if (latest.length > 1 || (latest.length && latest[0] !== "true" && latest[0] !== "false")) {
+    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
+  }
+  const latestOnly = latest[0] === "true";
+  const rawClientIds = values.getAll("api_client_id");
+  const parsedClientIds = rawClientIds.length === 1 ? parseSiteClientIdFilter(rawClientIds[0]!) : null;
+  if (rawClientIds.length > 1 || (rawClientIds.length === 1 && !parsedClientIds)) throw new HttpApiError(422, "validation_failed", "网站筛选无效");
+  const clientIds = parsedClientIds ?? [];
   const limits = values.getAll("limit");
   if (
     limits.length > 1 ||
@@ -4209,12 +4350,13 @@ function readWebhookDeliveryPageQuery(context: Context<AppEnvironment>): {
   }
   return {
     limit,
-    clientId,
+    clientIds,
     query,
+    latestOnly,
     status: status ?? null,
     cursor: cursors.length === 0
       ? null
-      : decodeWebhookDeliveryCursor(cursors[0] ?? "", status ?? null, query, clientId),
+      : decodeWebhookDeliveryCursor(cursors[0] ?? "", status ?? null, query, clientIds, latestOnly),
   };
 }
 
@@ -4286,44 +4428,27 @@ function decodeOrderWebhookDeliveryCursor(
   return { createdAt, deliveryId: match[3]! };
 }
 
-function encodeWebhookDeliveryCursor(cursor: WebhookDeliveryCursor | null, status: WebhookDeliveryStatus | null, query: ListQuery<DeliverySort>, clientId: string | null): string | null {
-  return encodeListCursor("deliveries", [query, status, clientId], cursor ? cursor.position ?? {value: cursor.createdAt, keys: [cursor.deliveryId]} : null);
+function deliveryCursorScope(query: ListQuery<DeliverySort>, status: WebhookDeliveryStatus | null, clientIds: readonly string[], latestOnly: boolean) {
+  // Keep cursors for the original, unfiltered list valid.
+  const scope = [query, status, canonicalSiteFilterScope(clientIds)];
+  return latestOnly ? [...scope, "latest"] : scope;
+}
+
+function encodeWebhookDeliveryCursor(cursor: WebhookDeliveryCursor | null, status: WebhookDeliveryStatus | null, query: ListQuery<DeliverySort>, clientIds: readonly string[], latestOnly: boolean): string | null {
+  return encodeListCursor("deliveries", deliveryCursorScope(query, status, clientIds, latestOnly), cursor ? cursor.position ?? {value: cursor.createdAt, keys: [cursor.deliveryId]} : null);
 }
 
 function decodeWebhookDeliveryCursor(
   value: string,
   expectedStatus: WebhookDeliveryStatus | null,
   query: ListQuery<DeliverySort>,
-  clientId: string | null,
+  clientIds: readonly string[],
+  latestOnly: boolean,
 ): WebhookDeliveryCursor {
-  const position = decodeListCursor(value, "deliveries", [query, expectedStatus, clientId], "number");
-  if (position) {
-    if (!ORDER_ID_PATTERN.test(position.keys[0]!) || (position.value === null && query.sortBy !== "next_attempt_at")) throw new ListQueryError("分页游标无效");
-    return {createdAt: query.sortBy === "created_at" ? position.value as number : 0, deliveryId: position.keys[0]!, position};
-  }
-  if (clientId !== null || !isDefaultQuery(query, "created_at", "asc")) throw new ListQueryError("旧游标仅能用于默认查询");
-  if (!/^[A-Za-z0-9_-]{1,256}$/.test(value)) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  const decoded = Buffer.from(value, "base64url");
-  if (
-    decoded.toString("base64url") !== value ||
-    decoded.some((byte) => byte > 0x7f)
-  ) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  const match =
-    /^perpay:webhook-deliveries:v1\n(\*|PENDING|LEASED|RETRY_WAIT|ACKNOWLEDGED|DEAD_LETTER)\n(0|[1-9][0-9]*)\n([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/
-      .exec(decoded.toString("ascii"));
-  const createdAt = Number(match?.[2]);
-  if (
-    !match ||
-    !Number.isSafeInteger(createdAt) ||
-    match[1] !== (expectedStatus ?? "*")
-  ) {
-    throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
-  }
-  return { createdAt, deliveryId: match[3]! };
+  const position = decodeListCursor(value, "deliveries", deliveryCursorScope(query, expectedStatus, clientIds, latestOnly), "number");
+  if (!position) throw new HttpApiError(422, "validation_failed", "查询参数校验失败");
+  if (!ORDER_ID_PATTERN.test(position.keys[0]!) || (position.value === null && query.sortBy !== "next_attempt_at")) throw new ListQueryError("分页游标无效");
+  return {createdAt: query.sortBy === "created_at" ? position.value as number : 0, deliveryId: position.keys[0]!, position};
 }
 
 function requireOrderId(value: string): string {
@@ -4425,6 +4550,7 @@ function serializeAdminOrderDetail(order: AdminOrderDetailProjection, database: 
     site_name: identity.site_name,
     note: order.note,
     notification: { notify_url: order.notification.notifyUrl },
+    latest_notification: latestOrderNotification(database, order.orderId),
     events: order.events.map((event) => ({
       event_id: event.eventId,
       sequence: event.sequence,
@@ -4492,12 +4618,14 @@ function serializeWebhookDeliverySummary(summary: WebhookDeliverySummary, remind
     reminder_ignored: reminderIgnored,
     is_latest: summary.isLatest,
     redelivery_blocked_reason: summary.redeliveryBlockedReason,
+    last_http_status: summary.lastHttpStatus,
     event: {
       event_type: summary.eventType,
       order_id: summary.orderId,
     },
     target: {
       format: summary.targetFormat,
+      target_url: summary.targetUrl,
       url_fingerprint: summary.targetUrlFingerprint,
     },
   };
@@ -4699,6 +4827,8 @@ function serializePaymentMatchDetail(review: PaymentMatchDetail, identity: Order
 function serializeReconciliationLedger(entry: ReconciliationLedgerProjection) {
   return {
     ledger_entry_id: entry.ledgerEntryId,
+    alipay_account_id: entry.alipayAccountId,
+    alipay_account_name: entry.alipayAccountName,
     external_event_id: entry.externalEventId,
     semantic_fingerprint: entry.semanticFingerprint,
     occurred_at: new Date(entry.occurredAt).toISOString(),
@@ -4958,6 +5088,7 @@ function serializeLedgerHealth(
 function serializeReconciliationHealth(
   health: ReconciliationSchedulerHealth & { readonly enabled: boolean },
   freshness: ConfirmationFreshness,
+  unpaidOrders?: number,
 ) {
   return {
     enabled: health.enabled,
@@ -4968,6 +5099,7 @@ function serializeReconciliationHealth(
     last_error_code: health.lastErrorCode,
     consecutive_failures: health.consecutiveFailures,
     pending_orders: health.pendingOrders,
+    ...(unpaidOrders !== undefined ? { unpaid_orders: unpaidOrders } : {}),
     continuation_pending: health.continuationPending,
     confirmation_ready: freshness.ready,
     last_success_age_milliseconds: freshness.lastSuccessAgeMilliseconds,
@@ -4975,7 +5107,13 @@ function serializeReconciliationHealth(
   };
 }
 
-function serializeWebhookHealth(health: WebhookSchedulerHealth) {
+function serializeWebhookHealth(
+  health: WebhookSchedulerHealth,
+  fallbackCounts?: { readonly queued: number; readonly leased: number; readonly retryWait: number },
+) {
+  const queued = health.queuedDeliveries ?? fallbackCounts?.queued;
+  const leased = health.leasedDeliveries ?? fallbackCounts?.leased;
+  const retryWait = health.retryWaitDeliveries ?? fallbackCounts?.retryWait;
   return {
     enabled: health.enabled,
     state: health.state,
@@ -4985,6 +5123,9 @@ function serializeWebhookHealth(health: WebhookSchedulerHealth) {
     last_error_code: health.lastErrorCode,
     consecutive_failures: health.consecutiveFailures,
     pending_deliveries: health.pendingDeliveries,
+    ...(queued !== undefined ? { queued_deliveries: queued } : {}),
+    ...(leased !== undefined ? { leased_deliveries: leased } : {}),
+    ...(retryWait !== undefined ? { retry_wait_deliveries: retryWait } : {}),
     dead_letters: health.deadLetters,
   };
 }
@@ -5019,7 +5160,7 @@ function serializeFinancialExceptionSummary(summary: FinancialExceptionSummary |
 
 function errorResponse(
   context: Context<AppEnvironment>,
-  status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 415 | 422 | 429 | 500 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 500 | 503,
   code: HttpErrorCode,
   message: string,
   fields?: Readonly<Record<string, string>>,
@@ -5040,34 +5181,54 @@ function errorResponse(
 }
 
 class HttpApiError extends Error {
-  readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 415 | 422 | 429 | 503;
+  readonly status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 503;
   readonly code: HttpErrorCode;
   readonly retryAfterSeconds: number | undefined;
+  readonly fields: Readonly<Record<string, string>> | undefined;
 
   constructor(
-    status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 415 | 422 | 429 | 503,
+    status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 503,
     code: HttpErrorCode,
     message: string,
     retryAfterSeconds?: number,
+    fields?: Readonly<Record<string, string>>,
   ) {
     super(message);
     this.name = "HttpApiError";
     this.status = status;
     this.code = code;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.fields = fields;
   }
 }
 
 function serializeManualRecommendation(value: ManualRecommendation | null) {
-  return value ? {amount_match: value.amountMatch, time_window_overlap: value.timeWindowOverlap, time_distance_milliseconds: value.timeDistanceMilliseconds} : null;
+  return value ? {
+    amount_match: value.amountMatch,
+    time_window_overlap: value.timeWindowOverlap,
+    time_distance_milliseconds: value.timeDistanceMilliseconds,
+    order_version: value.orderVersion,
+    order_payment_status: value.orderPaymentStatus,
+    ledger_match_count: value.ledgerMatchCount,
+    ...(value.previousRefundOrderIds.length ? { previous_refund_order_ids: value.previousRefundOrderIds } : {}),
+  } : null;
 }
 
 function scopedOrders(dependencies: AppDependencies, context: Context<AppEnvironment>): OrderService {
   return dependencies.sites ? dependencies.orders.forSite(context.get("apiClientId")) : dependencies.orders;
 }
 function serializeSite(site: SiteSnapshot) {
-  return { client_id: site.clientId, api_client_id: site.apiClientId, revision: site.revision, configuration: site.configuration, secrets: site.secrets,
-    created_at: new Date(site.createdAt).toISOString(), updated_at: new Date(site.updatedAt).toISOString(), deleted_at: site.deletedAt === null ? null : new Date(site.deletedAt).toISOString() };
+  return {
+    client_id: site.clientId,
+    api_client_id: site.apiClientId,
+    revision: site.revision,
+    configuration: site.configuration,
+    secrets: site.secrets,
+    webhook_key_id: site.webhookKeyId,
+    created_at: new Date(site.createdAt).toISOString(),
+    updated_at: new Date(site.updatedAt).toISOString(),
+    deleted_at: site.deletedAt === null ? null : new Date(site.deletedAt).toISOString(),
+  };
 }
 
 function adminQuery(context: Context<AppEnvironment>): URLSearchParams {
@@ -5082,13 +5243,21 @@ function administratorEndpoint(context: Context<AppEnvironment>, suffix: string)
   return "/api/admin/v1" + (clientId ? "/sites/" + encodeURIComponent(clientId) : "") + suffix;
 }
 
-function publicCheckout(dependencies: AppDependencies, token: string): PublicCheckoutProjection {
-  const checkout = dependencies.orders.publicCheckout(token);
-  if (!checkout.returnUrl || !dependencies.database.read(hasEpaySchema)) return checkout;
-  const orderId = dependencies.orders.publicCheckoutOrderId(token);
-  if (!dependencies.database.read(connection => readEpayOrder(connection, orderId))) return checkout;
-  return { ...checkout, returnUrl: new URL(
+function publicCheckout(dependencies: AppDependencies, token: string) {
+  const snapshot = dependencies.orders.publicCheckoutContext(token);
+  const { checkout, orderId } = snapshot;
+  const scope = currentAuditContext();
+  if (scope) {
+    scope.siteId = snapshot.siteId;
+    scope.siteName = snapshot.siteName;
+    scope.subjectType = "order";
+    scope.subjectId = orderId;
+  }
+  if (!checkout.returnUrl || !dependencies.database.read(hasEpaySchema)) return snapshot;
+  if (!dependencies.database.read(connection => readEpayOrder(connection, orderId))) return snapshot;
+  const returnUrl = new URL(
     `/api/public/v1/checkouts/${encodeURIComponent(token)}/return`,
     dependencies.config.publicOrigin,
-  ).href };
+  ).href;
+  return { ...snapshot, checkout: { ...checkout, returnUrl } };
 }

@@ -45,7 +45,7 @@ const config: WebhookDeliveryConfig = Object.freeze({
 });
 
 describe("WebhookDeliveryService", () => {
-  it("materializes and claims work before reporting an empty queue", async () => {
+  it("checks for missing work only after finding no due delivery", async () => {
     const store = new FakeWebhookStore(null);
     const transport = rejectingUnexpectedTransport();
     const service = new WebhookDeliveryService({
@@ -63,9 +63,9 @@ describe("WebhookDeliveryService", () => {
       outcome: null,
       errorCode: null,
     });
-    assert.deepEqual(store.materializeCalls, [{ limit: 64, now: 3_000 }]);
+    assert.deepEqual(store.materializeCalls, [{ limit: 64, now: 3_001 }]);
     assert.deepEqual(store.claimCalls, [{
-      now: 3_001,
+      now: 3_000,
       leaseMilliseconds: 7_000,
       maximumAttempts: 5,
     }]);
@@ -98,6 +98,7 @@ describe("WebhookDeliveryService", () => {
       outcome: "ACKNOWLEDGED",
       errorCode: null,
     });
+    assert.deepEqual(store.materializeCalls, []);
     assert.ok(request !== null);
     const sent = request as Parameters<WebhookTransport["post"]>[0];
     assert.equal(sent.targetUrl, "https://hooks.example.test/receive?tenant=personal");
@@ -118,7 +119,7 @@ describe("WebhookDeliveryService", () => {
       attemptId: ATTEMPT_ID,
       leaseToken: LEASE_TOKEN,
       outcome: "ACKNOWLEDGED",
-      now: 4_002,
+      now: 4_001,
       maximumAttempts: 5,
       retryBaseMilliseconds: 1_000,
       retryMaximumMilliseconds: 60_000,
@@ -170,9 +171,9 @@ describe("WebhookDeliveryService", () => {
         code: "ack_delivery_mismatch",
       },
       {
-        name: "unsupported content encoding",
+        name: "corrupt or unsupported content encoding",
         response: response({ contentEncoding: "gzip", body: ackBody() }),
-        outcome: "PERMANENT_FAILURE",
+        outcome: "RETRYABLE_FAILURE",
         code: "ack_content_encoding_invalid",
       },
       ...[201, 202, 203, 204, 300, 301, 302, 303, 304, 307, 308, 399, 401, 403, 404, 408, 409, 419, 422, 425, 429, 500, 503].map((status) => ({

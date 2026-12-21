@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 import type { AppDatabase } from "../database/database.ts";
 import { ALIPAY_ACCOUNT_GENERATION_PREFIX } from "../alipay-accounts/model.ts";
+import { paymentGroupSql, siblingProviderAccountKeysSql } from "../reconciliation/payment-identity.ts";
 import { listCreatedDates, listKeyset, listSearch } from "../database/list-query.ts";
 import { providerEndpoint, type ProviderEnvironment } from "../settings/model.ts";
 import { CreatedDateError } from "../shared/created-dates.ts";
@@ -207,7 +208,7 @@ export function readAdminLedgerPage(
   const { limit, sortBy, includeDuplicateVariants } = normalized;
   const rows = database.read(db => {
     if (includeDuplicateVariants) registerDuplicateFacts(db);
-    const statement = groupedQuery(normalized, limit + 1, query.environment === null || query.alipayAccountId !== undefined);
+    const statement = groupedQuery(db, normalized, limit + 1, query.environment === null || query.alipayAccountId !== undefined);
     return db.prepare(statement.sql).all(...statement.parameters);
   }) as unknown as GroupRow[];
   const selected = rows.slice(0, limit);
@@ -231,17 +232,17 @@ export function readAdminLedgerDetail(
 ): AdminLedgerDetail | null {
   const endpoint = environmentEndpoint(environment);
   if (!UUID.test(ledgerEntryId)) return null;
-  const row = database.read(db => {
-    const statement = groupedQuery({
-    endpoint, where: ["entry.ledger_entry_id = ?"], parameters: [ledgerEntryId], order: "desc",
-    sortBy: "occurred_at", cursor: null, includeDuplicateVariants: false, groupWhere: [], groupParameters: [],
-    includeMatchMetrics: false,
+  return database.read(db => {
+    const statement = groupedQuery(db, {
+      endpoint, where: ["entry.ledger_entry_id = ?"], parameters: [ledgerEntryId], order: "desc",
+      sortBy: "occurred_at", cursor: null, includeDuplicateVariants: false, groupWhere: [], groupParameters: [],
+      includeMatchMetrics: false,
     }, 1, accounts);
-    return db.prepare(statement.sql).get(...statement.parameters);
-  }) as unknown as GroupRow | undefined;
-  if (!row) return null;
-  const { summary, sources, matches, conflicts } = summarize(row, environment);
-  return { ...summary, sources, matches, conflicts };
+    const row = db.prepare(statement.sql).get(...statement.parameters) as unknown as GroupRow | undefined;
+    if (!row) return null;
+    const { summary, sources, matches, conflicts } = summarize(row, environment);
+    return { ...summary, sources, matches, conflicts };
+  });
 }
 
 function environmentEndpoint(environment: ProviderEnvironment | null): string | null {
@@ -364,15 +365,17 @@ function registerDuplicateFacts(database: DatabaseSync) {
 }
 
 function groupedQuery(
+  connection: DatabaseSync,
   options: Omit<ReturnType<typeof normalizeQuery>, "limit">,
   limit: number,
   accounts: boolean,
 ) {
   const { endpoint, where: predicates, parameters: filterParameters, order, sortBy, cursor,
     includeDuplicateVariants, groupWhere, groupParameters, includeMatchMetrics } = options;
+  const conflictSources = accounts ? siblingProviderAccountKeysSql(connection, "entry") : "SELECT entry.provider_account_key";
   const scopedEntries = `account_entries AS NOT MATERIALIZED (
     SELECT scoped_ledger.ledger_entry_id, scoped_ledger.provider_account_key, scoped_ledger.raw_event_id,
-           ${accounts ? "json_array(generation.account_id, identity.provider_endpoint, scoped_ledger.external_event_id)" : "scoped_ledger.external_event_id"} AS external_event_id,
+           ${accounts ? paymentGroupSql(connection) : "scoped_ledger.external_event_id"} AS external_event_id,
            scoped_ledger.external_event_id AS external_provider_event_id,
            ${accounts ? "generation.account_id" : "NULL"} AS alipay_account_id,
            ${accounts ? "account.name" : "NULL"} AS alipay_account_name,
@@ -433,10 +436,10 @@ function groupedQuery(
      WHERE conflict.existing_ledger_entry_id = source.ledger_entry_id
        AND conflict.conflict_type = 'DUPLICATE_EXTERNAL_ID'
     UNION
-    SELECT source.*, conflict.raw_event_id
-      FROM duplicate_sources AS source CROSS JOIN ledger_conflicts AS conflict
-     WHERE conflict.provider_account_key = source.provider_account_key
-       AND conflict.external_event_id = source.external_provider_event_id
+    SELECT entry.*, conflict.raw_event_id
+      FROM duplicate_sources AS entry CROSS JOIN ledger_conflicts AS conflict
+     WHERE conflict.provider_account_key IN (${conflictSources})
+       AND conflict.external_event_id = entry.external_provider_event_id
        AND conflict.conflict_type = 'DUPLICATE_EXTERNAL_ID'
   ), duplicate_inputs AS MATERIALIZED (
     SELECT source.ledger_entry_id, source.provider_account_key, source.external_event_id, source.external_provider_event_id,
@@ -512,56 +515,47 @@ function groupedQuery(
       'occurred_at_precision_ms', occurred_at_precision_ms, 'direction', direction,
       'currency', currency, 'alipay_order_no', alipay_order_no, 'merchant_order_no', merchant_order_no,
       'other_account', other_account, 'trans_memo', trans_memo, 'created_at', created_at, 'updated_at', updated_at
-    )) AS sources_json
-      FROM (SELECT * FROM selected_members ORDER BY external_event_id, source_rank)
+    ) ORDER BY source_rank) AS sources_json
+      FROM selected_members
      GROUP BY external_event_id
   ), match_payloads AS (
-    SELECT external_event_id, json_group_array(json_object(
-      'payment_match_id', payment_match_id, 'ledger_entry_id', ledger_entry_id,
-      'order_id', order_id, 'merchant_order_no', merchant_order_no, 'product_name', product_name,
-      'api_client_id', api_client_id, 'site_name', site_name, 'evidence_type', evidence_type,
-      'status', status, 'created_at', created_at, 'resolved_at', resolved_at
-    )) AS matches_json FROM (
-      SELECT member.external_event_id, match.payment_match_id, match.ledger_entry_id,
-             match.order_id, orders.merchant_order_no, orders.product_name, orders.api_client_id,
-             json_extract(site.configuration, '$.name') AS site_name,
-             match.evidence_type, match.status, match.created_at, match.resolved_at
-        FROM selected_members AS member
-        CROSS JOIN payment_matches AS match
-        JOIN payment_orders AS orders ON orders.order_id = match.order_id
-        LEFT JOIN sites AS site ON site.client_id = orders.api_client_id
-       WHERE match.ledger_entry_id = member.ledger_entry_id
-       ORDER BY match.created_at, match.payment_match_id
-    ) GROUP BY external_event_id
-  ), conflict_links AS MATERIALIZED (
-    SELECT member.external_event_id, conflict.conflict_id
+    SELECT member.external_event_id, json_group_array(json_object(
+      'payment_match_id', match.payment_match_id, 'ledger_entry_id', match.ledger_entry_id,
+      'order_id', match.order_id, 'merchant_order_no', orders.merchant_order_no, 'product_name', orders.product_name,
+      'api_client_id', orders.api_client_id, 'site_name', json_extract(site.configuration, '$.name'),
+      'evidence_type', match.evidence_type,
+      'status', match.status, 'created_at', match.created_at, 'resolved_at', match.resolved_at
+    ) ORDER BY match.created_at, match.payment_match_id) AS matches_json
       FROM selected_members AS member
+      CROSS JOIN payment_matches AS match
+      JOIN payment_orders AS orders ON orders.order_id = match.order_id
+      LEFT JOIN sites AS site ON site.client_id = orders.api_client_id
+     WHERE match.ledger_entry_id = member.ledger_entry_id
+     GROUP BY member.external_event_id
+  ), conflict_links AS MATERIALIZED (
+    SELECT entry.external_event_id, conflict.conflict_id
+      FROM selected_members AS entry
       CROSS JOIN ledger_conflicts AS conflict
-     WHERE conflict.provider_account_key = member.provider_account_key
-       AND conflict.external_event_id = member.external_provider_event_id
+     WHERE conflict.provider_account_key IN (${conflictSources})
+       AND conflict.external_event_id = entry.external_provider_event_id
     UNION
     SELECT member.external_event_id, conflict.conflict_id
       FROM selected_members AS member
       CROSS JOIN ledger_conflicts AS conflict
      WHERE conflict.existing_ledger_entry_id = member.ledger_entry_id
   ), conflict_payloads AS (
-    SELECT external_event_id, json_group_array(json_object(
-      'conflict_id', conflict_id, 'conflict_type', conflict_type, 'status', status,
-      'existing_ledger_entry_id', existing_ledger_entry_id, 'created_at', created_at, 'resolved_at', resolved_at,
-      'incoming_semantic_fingerprint', incoming_semantic_fingerprint,
-      'occurred_at_text', occurred_at_text, 'amount_text', amount_text, 'direction_text', direction_text,
-      'alipay_order_no', alipay_order_no, 'merchant_order_no', merchant_order_no,
-      'other_account', other_account, 'trans_memo', trans_memo
-    )) AS conflicts_json FROM (
-      SELECT link.external_event_id, conflict.conflict_id, conflict.conflict_type, conflict.status,
-             conflict.existing_ledger_entry_id, conflict.created_at, conflict.resolved_at,
-             conflict.incoming_semantic_fingerprint, raw.occurred_at_text, raw.amount_text, raw.direction_text,
-             raw.alipay_order_no, raw.merchant_order_no, raw.other_account, raw.trans_memo
-        FROM conflict_links AS link CROSS JOIN ledger_conflicts AS conflict
-        LEFT JOIN provider_raw_events AS raw ON raw.raw_event_id = conflict.raw_event_id
-       WHERE conflict.conflict_id = link.conflict_id
-       ORDER BY conflict.created_at, conflict.conflict_id
-    ) GROUP BY external_event_id
+    SELECT link.external_event_id, json_group_array(json_object(
+      'conflict_id', conflict.conflict_id, 'conflict_type', conflict.conflict_type, 'status', conflict.status,
+      'existing_ledger_entry_id', conflict.existing_ledger_entry_id, 'created_at', conflict.created_at, 'resolved_at', conflict.resolved_at,
+      'incoming_semantic_fingerprint', conflict.incoming_semantic_fingerprint,
+      'occurred_at_text', raw.occurred_at_text, 'amount_text', raw.amount_text, 'direction_text', raw.direction_text,
+      'alipay_order_no', raw.alipay_order_no, 'merchant_order_no', raw.merchant_order_no,
+      'other_account', raw.other_account, 'trans_memo', raw.trans_memo
+    ) ORDER BY conflict.created_at, conflict.conflict_id) AS conflicts_json
+      FROM conflict_links AS link CROSS JOIN ledger_conflicts AS conflict
+      LEFT JOIN provider_raw_events AS raw ON raw.raw_event_id = conflict.raw_event_id
+     WHERE conflict.conflict_id = link.conflict_id
+     GROUP BY link.external_event_id
   )
   SELECT selected.external_event_id, selected.sort_at, sources.sources_json,
          COALESCE(matches.matches_json, '[]') AS matches_json,

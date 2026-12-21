@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { AppDatabase } from "../src/database/database.ts";
-import { createLegacyAmountReuseOrder } from "./legacy-amount-reuse-fixture.ts";
+import { closeLegacySettledOrder, createLegacyAmountReuseOrder } from "./legacy-amount-reuse-fixture.ts";
 import { seedLegacyRefund } from "./legacy-refund-fixture.ts";
 import { OrderStore, type StoredOrderAggregate } from "../src/database/order-store.ts";
 import type { AccountLogDetail } from "../src/infrastructure/alipay/types.ts";
@@ -47,7 +47,7 @@ const PROVIDER_IDENTITY = {
 } as const;
 
 describe("automatic reconciliation settlement", () => {
-  it("preserves settled orders and accounting evidence while retiring overlapping duplicate ingestion", async () => {
+  it("preserves settled orders and accounting evidence when overlapping duplicate ingestion arrives", async () => {
     await withStores(async ({ database, databasePath, orders, reconciliation, recordCredit }) => {
       const order = createOrder(orders, "retained-settlement", 999);
       const entry = recordCredit("retained-settlement", order.order.payableAmountCents, EVENT_TIME);
@@ -79,9 +79,6 @@ describe("automatic reconciliation settlement", () => {
         Object.fromEntries(tables.map(table => [table, connection.prepare(`SELECT * FROM ${table}`).all()])));
       const before = financialSnapshot(database);
 
-      assert.equal(ledger.pruneIngestHistory(now + 1).deletedEvents, 1);
-      assert.equal(ledger.getRun(duplicateRun.ingestRunId), null);
-      assert.deepEqual(financialSnapshot(database), before);
       assert.equal(database.integrityCheck().ok, true);
       const backupPath = `${databasePath}.retained-backup`;
       await database.backup(backupPath);
@@ -90,6 +87,23 @@ describe("automatic reconciliation settlement", () => {
         assert.deepEqual(financialSnapshot(restored), before);
         assert.equal(restored.integrityCheck().ok, true);
       } finally { restored.close(); }
+    });
+  });
+
+  it("continues order review past same-second candidates without rechecking earlier exceptions", async () => {
+    await withStores(({ database, orders, reconciliation, recordCredit }) => {
+      const order = createOrder(orders, "review-cursor", 999).order;
+      const ids = ["first", "second", "third"].map(id =>
+        recordCredit(id, order.payableAmountCents, EVENT_TIME).ledgerEntryId,
+      ).sort();
+      const first = reconciliation.reconcileOrder(order.orderId, 1, BASE_TIME + 120_000);
+      assert.ok(first.hasMore && first.nextCursor);
+      const second = reconciliation.reconcileOrder(order.orderId, 1, BASE_TIME + 120_000, first.nextCursor);
+      assert.ok(second.hasMore && second.nextCursor);
+      const last = reconciliation.reconcileOrder(order.orderId, 1, BASE_TIME + 120_000, second.nextCursor);
+      assert.equal(last.hasMore, false);
+      assert.deepEqual([first, second, last].flatMap(page => page.results.map(row => row.ledgerEntryId)), ids);
+      assert.equal(database.integrityCheck().ok, true);
     });
   });
 
@@ -216,16 +230,19 @@ describe("automatic reconciliation settlement", () => {
     await withStores(async ({ database, orders, reconciliation, recordCredit, setNow }) => {
       const firstOrder = createOrder(orders, "cross-order-exception-first", 999);
       const entry = recordCredit("cross-order-exception-entry", 1_500, BASE_TIME);
+      assert.deepEqual(reconciliation.pendingLedgerPage(null).ledgerEntryIds, [entry.ledgerEntryId]);
       const unmatched = reconciliation.reconcileEntry(entry.ledgerEntryId, BASE_TIME + 200);
       assert.equal(unmatched.kind, "unmatched");
       if (unmatched.kind !== "unmatched") throw new Error("expected an amount exception");
       const originalException = reconciliation.exception(unmatched.exceptionId);
       assert.equal(originalException?.exceptionType, "AMOUNT_MISMATCH");
       assert.equal(originalException?.orderId, firstOrder.order.orderId);
+      assert.deepEqual(reconciliation.pendingLedgerPage(null).ledgerEntryIds, []);
 
       setNow(BASE_TIME + 500);
       const secondOrder = createOrder(orders, "cross-order-exception-second", 1_499);
       assert.equal(secondOrder.order.payableAmountCents, entry.amountCents);
+      assert.deepEqual(reconciliation.pendingLedgerPage(null).ledgerEntryIds, [entry.ledgerEntryId]);
       const settled = reconciliation.reconcileEntry(entry.ledgerEntryId, BASE_TIME + 3_000);
       assert.equal(settled.kind, "auto_settled");
 
@@ -239,6 +256,7 @@ describe("automatic reconciliation settlement", () => {
       );
       const supersededException = reconciliation.exception(unmatched.exceptionId);
       assert.equal(supersededException?.status, "RESOLVED");
+      assert.deepEqual(reconciliation.pendingLedgerPage(null).ledgerEntryIds, []);
       assert.equal(supersededException?.resolution?.resolution, "superseded_by_settlement");
       assert.equal(
         supersededException?.resolution?.payment_match_id,
@@ -267,7 +285,11 @@ describe("automatic reconciliation settlement", () => {
       );
 
       setNow(BASE_TIME + 400);
-      assert.ok(orders.closeOrder(API_CLIENT_ID, firstOrder.order.orderId));
+      // Production merchant closeOrder refuses to close an already-CONFIRMED order.
+      const unclosed = orders.closeOrder(API_CLIENT_ID, firstOrder.order.orderId);
+      assert.equal(unclosed?.order.checkoutStatus, "OPEN");
+      // Seed historical closed-settled slot to verify overlap defense for upgraded DBs.
+      closeLegacySettledOrder(database, firstOrder.order.orderId, BASE_TIME + 400);
       setNow(BASE_TIME + 600);
       const secondOrder = createOrder(orders, "settled-overlap-second", 999, { database, now: BASE_TIME + 600 });
       assert.equal(secondOrder.order.payableAmountCents, firstOrder.order.payableAmountCents);
@@ -350,7 +372,7 @@ describe("automatic reconciliation settlement", () => {
         "auto_settled",
       );
       setNow(EVENT_TIME + 200);
-      assert.ok(orders.closeOrder(API_CLIENT_ID, firstOrder.order.orderId));
+      closeLegacySettledOrder(database, firstOrder.order.orderId, EVENT_TIME + 200);
 
       setNow(EVENT_TIME + 400);
       const secondOrder = createOrder(orders, "multiple-overlap-second", 999, { database, now: EVENT_TIME + 400 });
@@ -368,7 +390,7 @@ describe("automatic reconciliation settlement", () => {
         now: EVENT_TIME + 500,
       });
       setNow(EVENT_TIME + 700);
-      assert.ok(orders.closeOrder(API_CLIENT_ID, secondOrder.order.orderId));
+      closeLegacySettledOrder(database, secondOrder.order.orderId, EVENT_TIME + 700);
 
       setNow(EVENT_TIME + 900);
       const thirdOrder = createOrder(orders, "multiple-overlap-third", 999, { database, now: EVENT_TIME + 900 });
@@ -408,7 +430,7 @@ describe("automatic reconciliation settlement", () => {
         "auto_settled",
       );
       setNow(BASE_TIME + 400);
-      assert.ok(orders.closeOrder(API_CLIENT_ID, firstOrder.order.orderId));
+      closeLegacySettledOrder(database, firstOrder.order.orderId, BASE_TIME + 400);
 
       setNow(BASE_TIME + 1_000);
       const secondOrder = createOrder(orders, "settled-boundary-second", 999, { database, now: BASE_TIME + 1_000 });
@@ -605,6 +627,7 @@ describe("automatic reconciliation settlement", () => {
     await withStores(async ({ database, orders, reconciliation, recordCredit }) => {
       const order = createOrder(orders, "rollback", 999);
       const entry = recordCredit("rollback-entry", order.order.payableAmountCents, EVENT_TIME);
+      assert.deepEqual(reconciliation.pendingLedgerPage(null).ledgerEntryIds, [entry.ledgerEntryId]);
       database.write((connection) => connection.exec(`
         CREATE TRIGGER test_abort_outbox
         BEFORE INSERT ON outbox_events
@@ -617,6 +640,7 @@ describe("automatic reconciliation settlement", () => {
         /test outbox failure/,
       );
       database.write((connection) => connection.exec("DROP TRIGGER test_abort_outbox"));
+      assert.deepEqual(reconciliation.pendingLedgerPage(null).ledgerEntryIds, [entry.ledgerEntryId]);
       assert.equal(orders.orderById(API_CLIENT_ID, order.order.orderId)?.order.paymentStatus, "UNPAID");
       database.read((connection) => {
         assert.equal(readCount(connection, "match_candidates"), 0);

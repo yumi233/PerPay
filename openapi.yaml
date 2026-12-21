@@ -1,7 +1,7 @@
 openapi: 3.1.1
 info:
   title: PerPay Native API
-  version: 1.1.0
+  version: 1.2.0
   summary: Self-hosted collection-code payment and reconciliation API
   license:
     name: MIT
@@ -17,6 +17,8 @@ info:
     `Site.client_id`. Signed business requests use the current public `Site.api_client_id`
     in their client ID header. The authenticated website status returns that public value
     as `client_id` and the stable management identity as `site_id`.
+    Database-backed requests can return HTTP 503 with `system_not_ready` and
+    `Retry-After` while the instance cannot verify its database lease.
 servers:
   - url: /
 tags:
@@ -44,10 +46,8 @@ tags:
       signed protocol described under `webhooks`.
   - name: System
     description: Public application probes and authenticated instance status.
-  - name: History Archives
-    description: 创建、查看、下载与手动永久删除历史归档，创建操作由维护任务执行。
   - name: Maintenance
-    description: 管理员直接创建备份、恢复备份、删除备份和归档历史，查询执行进度与结果。
+    description: 管理员直接创建备份、恢复备份和删除备份，查询执行进度与结果。
 paths:
   /api/admin/v1/audit-events:
     get:
@@ -55,7 +55,7 @@ paths:
         - "Audit"
       operationId: "listAuditEvents"
       summary: "查询审计记录"
-      description: "Authenticated global history combining permanent core facts and activity retained for 30 days. Fixed descending order by occurrence time, source and sequence. Snapshot cursors bind filters, page size and both source high-water marks. Minute aggregates retain their first occurrence timestamp while their counters may advance. Related core facts and execution results remain distinct records."
+      description: "Authenticated global history combining permanent core facts (enriched with linked retained HTTP request method, route, status and duration when available) and activity retained for 30 days. Fixed descending order by occurrence time, source and sequence. Snapshot cursors bind filters, page size and both source high-water marks. Minute aggregates retain their first occurrence timestamp while their counters may advance. Set deduplicate_http=true when reading combined views to omit HTTP activity rows already represented by core audit events."
       security:
         -
           AdminSessionCookie: []
@@ -121,8 +121,8 @@ paths:
           required: false
           schema:
             type: "string"
-            maxLength: 128
-            description: "Historical website ID; unassociated selects only records without a recorded website association."
+            maxLength: 13000
+            description: "One or more comma-separated historical website IDs (max 100); unassociated selects records without a recorded website association."
         -
           name: "source_address"
           in: "query"
@@ -155,6 +155,13 @@ paths:
             type: "string"
             maxLength: 100
             description: "Literal search across event/action/actor/subject/request/activity/site IDs, recorded site names, source IPs and route templates. Does not search raw bodies."
+        -
+          name: "deduplicate_http"
+          in: "query"
+          required: false
+          schema:
+            type: "boolean"
+            description: "When true, omits HTTP activity rows that already emitted one or more core audit events."
         -
           name: "limit"
           in: "query"
@@ -907,13 +914,17 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Health'
+                oneOf:
+                  - $ref: '#/components/schemas/Health'
+                  - $ref: '#/components/schemas/MaintenanceHealth'
         '503':
           description: The database, lease, schema, clock, maintenance state, or storage is unhealthy
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Health'
+                oneOf:
+                  - $ref: '#/components/schemas/Health'
+                  - $ref: '#/components/schemas/MaintenanceHealth'
   /readyz:
     get:
       tags: [System]
@@ -944,7 +955,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Readiness'
+                oneOf:
+                  - $ref: '#/components/schemas/Readiness'
+                  - $ref: '#/components/schemas/MaintenanceHealth'
   /api/admin/v1/setup:
     post:
       tags: [Admin Session]
@@ -1046,6 +1059,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminSessionEnvelope'
         '401': { $ref: '#/components/responses/AdminUnauthorized' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /api/admin/v1/sessions:
     get:
       tags: [Admin Session]
@@ -1212,13 +1226,12 @@ paths:
     post:
       tags: [Maintenance]
       operationId: startMaintenanceJob
-      summary: 提交备份、恢复、删除备份或历史归档任务
+      summary: 提交备份、恢复或删除备份任务
       description: >-
         返回 202 表示任务已接收，执行结果通过 GET 查询。
         operation_id 由调用方生成；当前进程保留最近 20 项任务，相同编号和请求内容返回已有任务，
         相同编号用于不同内容返回 maintenance_operation_conflict。进程重启后不保留这些任务查询记录。
-        ARCHIVE 与 RESTORE 自动暂停业务请求，完成后重新打开数据库和业务服务；
-        RESTORE 会先保存一份需手动删除的恢复前副本，完成后要求重新登录。
+        RESTORE 会自动暂停业务请求并先保存一份需手动删除的恢复前副本，完成后重新打开数据库和业务服务并要求重新登录。
         RESTORE 与 DELETE_BACKUP 的 expected_sha256 必须来自备份文件列表中选中的文件。
       x-perpay-requires-same-origin: true
       security:
@@ -1295,190 +1308,6 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-  /api/admin/v1/archives:
-    get:
-      tags: [History Archives]
-      operationId: listHistoryArchives
-      summary: 列出历史归档
-      description: 按创建时间倒序返回全部归档，包括删除记录。归档长期保留，不自动过期。
-      security:
-        - AdminSessionCookie: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          description: 历史归档列表
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/HistoryArchiveListEnvelope' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-  /api/admin/v1/archives/{archiveId}:
-    get:
-      tags: [History Archives]
-      operationId: getHistoryArchive
-      summary: 查看归档信息和分页订单
-      description: 归档订单按订单编号升序排列，下一页使用上一页返回的 next_cursor。
-      security:
-        - AdminSessionCookie: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/HistoryArchiveId'
-        - name: cursor
-          in: query
-          required: false
-          description: 上一页的 next_cursor；返回此订单编号之后的记录。
-          schema: { type: string, format: uuid }
-        - name: limit
-          in: query
-          required: false
-          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
-      responses:
-        '200':
-          description: 归档信息和当前页订单
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/HistoryArchiveOrdersEnvelope' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '404': { $ref: '#/components/responses/HistoryArchiveNotFound' }
-        '409': { $ref: '#/components/responses/HistoryArchiveConflict' }
-        '410': { $ref: '#/components/responses/HistoryArchiveDeleted' }
-        '422':
-          description: validation_failed；分页参数无效。
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-    delete:
-      tags: [History Archives]
-      operationId: deleteHistoryArchive
-      summary: 永久删除归档文件
-      description: >-
-        删除该归档文件及其中保存的历史记录，保留归档摘要和删除时间。
-        expected_sha256 必须与确认删除时读取的归档校验值相同。
-        已确认删除但文件清理中断时返回 archive_delete_pending；使用相同参数重试即可继续清理。
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      x-perpay-requires-same-origin: true
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-        - $ref: '#/components/parameters/HistoryArchiveId'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/DeleteHistoryArchiveRequest' }
-      responses:
-        '200':
-          description: 归档文件已删除，返回删除记录；重复删除返回同一记录。
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/HistoryArchiveEnvelope' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403':
-          description: 来源或 CSRF 校验失败，或当前为只读演示模式。
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-        '404': { $ref: '#/components/responses/HistoryArchiveNotFound' }
-        '409': { $ref: '#/components/responses/HistoryArchiveConflict' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422':
-          description: validation_failed；缺少校验值或校验值格式无效。
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-  /api/admin/v1/archives/{archiveId}/orders/{orderId}:
-    get:
-      tags: [History Archives]
-      operationId: getArchivedOrder
-      summary: 查看归档订单及关联记录
-      security:
-        - AdminSessionCookie: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/HistoryArchiveId'
-        - $ref: '#/components/parameters/OrderId'
-      responses:
-        '200':
-          description: 归档时保存的订单和关联业务记录
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ArchivedOrderEnvelope' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '404': { $ref: '#/components/responses/HistoryArchiveNotFound' }
-        '409': { $ref: '#/components/responses/HistoryArchiveConflict' }
-        '410': { $ref: '#/components/responses/HistoryArchiveDeleted' }
-  /api/admin/v1/archives/{archiveId}/records:
-    get:
-      tags: [History Archives]
-      operationId: getHistoryArchiveRecords
-      summary: 按表分页查看全部归档记录
-      description: 包含订单、流水、采集批次和请求检查点等全部归档记录。即使归档中没有订单，也可以通过此接口查看内容。
-      security:
-        - AdminSessionCookie: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/HistoryArchiveId'
-        - name: table
-          in: query
-          required: false
-          description: 数据表名；未指定时返回全部表的记录。
-          schema: { type: string, minLength: 1, maxLength: 128 }
-        - name: cursor
-          in: query
-          required: false
-          description: 上一页的 next_cursor，表示最后一条记录的内部序号。
-          schema: { type: string, pattern: '^\d{1,15}$' }
-        - name: limit
-          in: query
-          required: false
-          schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
-      responses:
-        '200':
-          description: 归档信息、所有数据表的记录数量和当前页记录
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/HistoryArchiveRecordsEnvelope' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '404': { $ref: '#/components/responses/HistoryArchiveNotFound' }
-        '409': { $ref: '#/components/responses/HistoryArchiveConflict' }
-        '410': { $ref: '#/components/responses/HistoryArchiveDeleted' }
-        '422':
-          description: validation_failed；数据表或分页参数无效。
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-  /api/admin/v1/archives/{archiveId}/download:
-    get:
-      tags: [History Archives]
-      operationId: downloadHistoryArchive
-      summary: 下载历史归档文件
-      description: 返回包含归档订单、流水和关联记录的 SQLite 文件，并记录下载请求。
-      security:
-        - AdminSessionCookie: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/HistoryArchiveId'
-      responses:
-        '200':
-          description: 归档 SQLite 文件
-          headers:
-            Content-Disposition:
-              schema: { type: string }
-              description: attachment; filename="history-{archiveId}.sqlite3"
-            Content-Length:
-              schema: { type: integer, minimum: 0 }
-          content:
-            application/vnd.sqlite3:
-              schema: { type: string, format: binary }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '404': { $ref: '#/components/responses/HistoryArchiveNotFound' }
-        '409': { $ref: '#/components/responses/HistoryArchiveConflict' }
-        '410': { $ref: '#/components/responses/HistoryArchiveDeleted' }
   /api/admin/v1/system/ledger/scan:
     post:
       tags:
@@ -1537,6 +1366,8 @@ paths:
       summary: 按所选通道检查官方更新，不执行更新
       description: >-
         仅查询 GitHub Mashiro0619/PerPay 的公开 Release，不发送实例配置、订单或密钥。
+        发现更新时，按选中 Release 的正文提供有长度限制的纯文本变更摘要、破坏性变更与升级说明。
+        未列出破坏性变更不代表保证兼容。跨主版本升级仍应核对发布要求。
         channel 省略时默认 prerelease，包含正式版及预发布版，与已安装版本无关。
         stable 仅检查稳定版；prerelease 按 SemVer 优先级选择正式版及预发布版中的最高版本。
         预发布列表分页读取有界，超出上限或读取失败时返回不可用，不把不完整结果当作最新版本。
@@ -1587,82 +1418,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-  /api/admin/v1/system/update/status:
-    get:
-      tags: [System]
-      operationId: getSelfUpdateStatus
-      summary: 查询在线一键更新能力及当前执行状态
-      description: >-
-        查询伴生更新器（docker-compose.updater.yml）是否可用、当前是否可触发更新前在线备份，
-        以及当前正在执行或最近一次的在线更新任务状态。未启用伴生更新器时仍返回 200（enabled 为 false），
-        便于管理界面降级展示升级助手。
-      security:
-        - AdminSessionCookie: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          description: 在线一键更新能力及任务状态
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SelfUpdateStatusEnvelope'
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-  /api/admin/v1/system/update/apply:
-    post:
-      tags: [System]
-      operationId: applySelfUpdate
-      summary: 发起官方版本在线一键更新
-      description: >-
-        仅当伴生更新器可用且目标版本号严格高于当前版本时受理，不支持降级。
-        默认先通过维护服务创建一份在线数据库备份；若备份失败则中止升级且不影响正在运行的服务。
-        备份完成后移交伴生更新器拉取 ghcr.io/mashiro0619/perpay:<target_version> 并重建服务容器，
-        若新容器健康检查失败则自动回滚至原容器。
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SelfUpdateApplyRequest'
-      responses:
-        '202':
-          description: 更新任务已受理，或相同 operation_id 已有对应任务。
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SelfUpdateJobEnvelope'
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403':
-          description: 来源或 CSRF 校验失败，或当前为只读演示模式（demo_read_only）。
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-        '409':
-          description: update_in_progress、maintenance_in_progress 或 operation_conflict。
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422':
-          description: validation_failed；目标版本号格式无效、低于或等于当前版本，或操作编号无效。
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-        '503':
-          description: self_update_unavailable；伴生更新器未启用或暂时不可达。
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
   /api/admin/v1/system/analytics:
     get:
       tags: [System]
@@ -1711,8 +1466,8 @@ paths:
         - name: api_client_id
           in: query
           required: false
-          description: "Omit for global totals; otherwise use the same site scope as the reminder list."
-          schema: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$' }
+          description: "Omit for global totals; otherwise pass one or more comma-separated site client IDs (max 100) matching the reminder list scope."
+          schema: { type: string, minLength: 1, maxLength: 6500 }
       responses:
         '200':
           description: Current actionable reminder totals
@@ -1755,8 +1510,8 @@ paths:
         - name: api_client_id
           in: query
           required: false
-          description: Restrict to explicitly owned order reminders; excludes unallocated ledger conflicts.
-          schema: { type: string, minLength: 1, maxLength: 64 }
+          description: Restrict to explicitly owned order reminders for one or more comma-separated site client IDs (max 100); excludes unallocated ledger conflicts.
+          schema: { type: string, minLength: 1, maxLength: 6500 }
         - $ref: '#/components/parameters/RequestId'
         - name: type
           in: query
@@ -1805,6 +1560,7 @@ paths:
               schema: { $ref: '#/components/schemas/AdminWorkItemPageEnvelope' }
         '401': { $ref: '#/components/responses/AdminUnauthorized' }
         '422': { $ref: '#/components/responses/ValidationFailed' }
+        '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/admin/v1/work-items/actions/ignore-all:
     post:
@@ -2203,7 +1959,7 @@ paths:
               schema: { type: string }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/OrderEnvelope' }
+              schema: { $ref: '#/components/schemas/AdminTestPaymentOrderEnvelope' }
         '201':
           description: Test order created
           headers:
@@ -2211,7 +1967,7 @@ paths:
               schema: { type: string }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/OrderEnvelope' }
+              schema: { $ref: '#/components/schemas/AdminTestPaymentOrderEnvelope' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/AdminUnauthorized' }
         '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
@@ -2220,375 +1976,6 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '422': { $ref: '#/components/responses/ValidationFailed' }
         '503': { $ref: '#/components/responses/Unavailable' }
-  /api/admin/v1/settings/collection:
-    put:
-      tags:
-        - Admin Settings
-      operationId: updateCollectionSettings
-      deprecated: true
-      summary: Save the collection QR code only
-      description: "The supplied revision must equal the current settings revision. This payment-affecting mutation pauses payment readiness while the runtime is replaced. All responses use `Cache-Control: no-store`."
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: "#/components/parameters/RequestId"
-        - $ref: "#/components/parameters/AdminOrigin"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/CollectionSettingsRequest"
-      responses:
-        "410":
-          description: 支付宝配置已迁移到支付宝账号，请使用 /api/admin/v1/alipay-accounts 下的对应账号接口。
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-        "200":
-          description: Collection settings saved and runtime settings returned
-          headers:
-            Cache-Control:
-              $ref: "#/components/headers/NoStore"
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/RuntimeSettingsEnvelope"
-        "400":
-          $ref: "#/components/responses/BadRequest"
-        "401":
-          $ref: "#/components/responses/AdminUnauthorized"
-        "403":
-          $ref: "#/components/responses/FinancialWriteForbidden"
-        "409":
-          $ref: "#/components/responses/SettingsConflict"
-        "413":
-          $ref: "#/components/responses/TooLarge"
-        "415":
-          $ref: "#/components/responses/UnsupportedMediaType"
-        "422":
-          $ref: "#/components/responses/SettingsValidationFailed"
-        "503":
-          $ref: "#/components/responses/SettingsUnavailable"
-  /api/admin/v1/settings/provider:
-    put:
-      tags:
-        - Admin Settings
-      operationId: updateProviderSettings
-      deprecated: true
-      summary: Save Alipay Open Platform application settings only
-      description: |
-        The supplied revision must equal the current settings revision. During initial setup the
-        application private key may be omitted after the dedicated generation action; the staged
-        encrypted key is then used automatically. The platform public key is still required.
-        For the same active application, omitted keys retain their current values. Switching
-        environment or application ID requires both keys and is rejected while unsafe open
-        payment work exists. Keys remain encrypted at rest. The saved Alipay platform public key
-        is returned in provider.platform_public_key for editing. Application private keys and
-        other secrets are not returned; revealing secrets requires the separate audited action.
-        All responses use `Cache-Control: no-store`.
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: "#/components/parameters/RequestId"
-        - $ref: "#/components/parameters/AdminOrigin"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/ProviderSettingsRequest"
-      responses:
-        "410":
-          description: 支付宝配置已迁移到支付宝账号，请使用 /api/admin/v1/alipay-accounts 下的对应账号接口。
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-        "200":
-          description: Provider settings saved and runtime settings returned
-          headers:
-            Cache-Control:
-              $ref: "#/components/headers/NoStore"
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/RuntimeSettingsEnvelope"
-        "400":
-          $ref: "#/components/responses/BadRequest"
-        "401":
-          $ref: "#/components/responses/AdminUnauthorized"
-        "403":
-          $ref: "#/components/responses/FinancialWriteForbidden"
-        "409":
-          $ref: "#/components/responses/SettingsConflict"
-        "413":
-          $ref: "#/components/responses/TooLarge"
-        "415":
-          $ref: "#/components/responses/UnsupportedMediaType"
-        "422":
-          $ref: "#/components/responses/SettingsValidationFailed"
-        "503":
-          $ref: "#/components/responses/SettingsUnavailable"
-  /api/admin/v1/settings/provider/application-key/actions/generate:
-    post:
-      tags: [Admin Settings]
-      operationId: generateProviderApplicationKey
-      deprecated: true
-      summary: Generate the provider application RSA key pair before initial provider setup
-      description: >-
-        Ensures that one 2048-bit RSA application key pair exists for initial setup. The private
-        key is encrypted at rest and is not included in this generation response; it remains
-        available only through the separate audited secret-reveal operation. The response
-        contains the single-line SPKI Base64 application public key that must be uploaded to the
-        provider console. Repeating this action before activation returns the same key without
-        replacing it. This action is unavailable after a provider generation exists; active-key
-        rotation uses the separate regenerate and activate actions. The provider platform public
-        key must still be copied from the provider console. The supplied revision must be current
-        when a key needs to be created. A retry with an older revision is accepted after the key
-        exists and returns that same key; a future revision is rejected. All responses use
-        `Cache-Control: no-store`.
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/SettingsRevisionRequest' }
-      responses:
-        "410":
-          description: 支付宝配置已迁移到支付宝账号，请使用 /api/admin/v1/alipay-accounts 下的对应账号接口。
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-        '200':
-          description: Existing initial application public key returned without replacement
-          headers:
-            Cache-Control: { $ref: '#/components/headers/NoStore' }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ProviderApplicationKeyGenerationEnvelope' }
-        '201':
-          description: Application private key encrypted and uploadable public key returned
-          headers:
-            Cache-Control: { $ref: '#/components/headers/NoStore' }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ProviderApplicationKeyGenerationEnvelope' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
-        '409': { $ref: '#/components/responses/SettingsConflict' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422': { $ref: '#/components/responses/SettingsValidationFailed' }
-        '503': { $ref: '#/components/responses/SettingsUnavailable' }
-  /api/admin/v1/settings/provider/application-key/actions/regenerate:
-    post:
-      tags: [Admin Settings]
-      operationId: regenerateProviderApplicationKey
-      deprecated: true
-      summary: Regenerate an initial application key or prepare a pending replacement
-      description: >-
-        Before any provider has been configured, replaces the staged application key pair immediately.
-        For an active provider, stores a new encrypted key pair as pending without changing the active
-        key, payment revision, or provider account identity. Upload the pending public key to Alipay
-        and use the activate action. The change_id and base_fingerprint identify the explicit operation;
-        retries with the same original request reuse its result. Another pending change must first be
-        activated or discarded. Private keys are never returned. All responses use Cache-Control: no-store.
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/RegenerateProviderApplicationKeyRequest' }
-      responses:
-        "410":
-          description: 支付宝配置已迁移到支付宝账号，请使用 /api/admin/v1/alipay-accounts 下的对应账号接口。
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-        '200':
-          description: Application key operation result, including an idempotent retry
-          headers:
-            Cache-Control: { $ref: '#/components/headers/NoStore' }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ProviderApplicationKeyGenerationEnvelope' }
-        '201':
-          description: New initial or pending application key generated
-          headers:
-            Cache-Control: { $ref: '#/components/headers/NoStore' }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ProviderApplicationKeyGenerationEnvelope' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
-        '409': { $ref: '#/components/responses/SettingsConflict' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422': { $ref: '#/components/responses/SettingsValidationFailed' }
-        '503': { $ref: '#/components/responses/SettingsUnavailable' }
-  /api/admin/v1/settings/provider/application-key/actions/activate:
-    post:
-      tags: [Admin Settings]
-      operationId: activateProviderApplicationKey
-      deprecated: true
-      summary: Verify and activate the pending application key
-      description: >-
-        Performs one bounded read-only account-log query signed with the pending private key and verifies
-        the Alipay response before changing settings. Required platform_public_key must be copied from
-        the same Alipay application after uploading the pending application public key. It is not
-        the application public key; the server never falls back to the saved verification key.
-        Failure preserves both active and pending keys.
-        Success atomically promotes the pending private key and the verified Alipay public key,
-        increments payment revision and restarts dependent workers, preserving the provider account
-        identity and existing ledger/order associations. The probe never ingests ledger data or marks
-        collection ready. A retry of the successful action returns the current state without rotating
-        again. All responses use Cache-Control: no-store.
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/ActivateProviderApplicationKeyRequest' }
-      responses:
-        "410":
-          description: 支付宝配置已迁移到支付宝账号，请使用 /api/admin/v1/alipay-accounts 下的对应账号接口。
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-        '200':
-          description: Application key operation result, including an idempotent retry
-          headers:
-            Cache-Control: { $ref: '#/components/headers/NoStore' }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/RuntimeSettingsEnvelope' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
-        '409': { $ref: '#/components/responses/SettingsConflict' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422': { $ref: '#/components/responses/SettingsValidationFailed' }
-        '503': { $ref: '#/components/responses/SettingsUnavailable' }
-  /api/admin/v1/settings/provider/application-key/actions/discard:
-    post:
-      tags: [Admin Settings]
-      operationId: discardProviderApplicationKey
-      deprecated: true
-      summary: Discard a pending application key without changing the active key
-      description: >-
-        Discards only the pending encrypted key in PerPay; it does not undo an upload in the Alipay console.
-        If the new public key was uploaded, restore the current application public key in Alipay first.
-        Active credentials and payment revision do not change. Repeating the same discarded action
-        is idempotent. The metadata-only audit/history is retained. All responses use Cache-Control: no-store.
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/ApplicationKeyChangeActionRequest' }
-      responses:
-        "410":
-          description: 支付宝配置已迁移到支付宝账号，请使用 /api/admin/v1/alipay-accounts 下的对应账号接口。
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-        '200':
-          description: Application key operation result, including an idempotent retry
-          headers:
-            Cache-Control: { $ref: '#/components/headers/NoStore' }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/RuntimeSettingsEnvelope' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
-        '409': { $ref: '#/components/responses/SettingsConflict' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422': { $ref: '#/components/responses/SettingsValidationFailed' }
-        '503': { $ref: '#/components/responses/SettingsUnavailable' }
-  /api/admin/v1/settings/notifications:
-    put:
-      tags: [Admin Settings]
-      operationId: updateNotificationSettings
-      summary: Save outbound notification policy
-      description: >-
-        Enabling notifications requires one public HTTPS origin. The server creates a signing
-        secret when enabling notifications for the first time, stores it encrypted, and returns
-        only masked metadata. The supplied revision must be current. All responses use
-        `Cache-Control: no-store`.
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/NotificationSettingsRequest' }
-      responses:
-        '200':
-          description: Notification settings saved and runtime settings returned
-          headers:
-            Cache-Control: { $ref: '#/components/headers/NoStore' }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/RuntimeSettingsEnvelope' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
-        '409': { $ref: '#/components/responses/SettingsConflict' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422': { $ref: '#/components/responses/SettingsValidationFailed' }
-        '503': { $ref: '#/components/responses/SettingsUnavailable' }
   /api/admin/v1/settings/advanced:
     put:
       tags: [Admin Settings]
@@ -2628,88 +2015,6 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/AdminUnauthorized' }
         '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
-        '409': { $ref: '#/components/responses/SettingsConflict' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422': { $ref: '#/components/responses/SettingsValidationFailed' }
-        '503': { $ref: '#/components/responses/SettingsUnavailable' }
-  /api/admin/v1/settings/api-key/actions/rotate:
-    post:
-      tags: [Admin Settings]
-      operationId: rotateApiClientSecret
-      summary: Rotate the API client secret
-      description: >-
-        Rotates the fixed `default` API client to a new key generation. The old secret becomes
-        invalid immediately. The new plaintext secret is returned only by this response; later
-        settings reads expose masked metadata only. The supplied revision must be current. Never
-        cache, log, or place this response in a URL. All responses use `Cache-Control: no-store`.
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/SettingsRevisionRequest' }
-      responses:
-        '201':
-          description: API secret rotated and returned once
-          headers:
-            Cache-Control: { $ref: '#/components/headers/NoStore' }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ApiSecretRotationEnvelope' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
-        '409': { $ref: '#/components/responses/SettingsConflict' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422': { $ref: '#/components/responses/SettingsValidationFailed' }
-        '503': { $ref: '#/components/responses/SettingsUnavailable' }
-  /api/admin/v1/settings/notification-key/actions/rotate:
-    post:
-      tags: [Admin Settings]
-      operationId: rotateWebhookSigningSecret
-      summary: Rotate the existing notification signing secret
-      description: >-
-        Replaces an existing notification signing secret without enabling notifications or changing
-        delivery settings. Newly sent and retried deliveries use the new secret after runtime
-        replacement; requests already in flight can still carry the old signature. Update the receiver
-        verification configuration promptly. Completed deliveries are not replayed. The supplied
-        revision must be current; do not retry an uncertain result with a newer revision. Read
-        current settings and reveal webhook_secret to recover. Plaintext is returned only here
-        and through the audited reveal action. Never cache or log it. All responses use no-store.
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/SettingsRevisionRequest' }
-      responses:
-        '201':
-          description: Notification signing secret rotated and returned once
-          headers:
-            Cache-Control: { $ref: '#/components/headers/NoStore' }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/WebhookSecretRotationEnvelope' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
-        '404': { $ref: '#/components/responses/SecretNotFound' }
         '409': { $ref: '#/components/responses/SettingsConflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
@@ -2858,47 +2163,6 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '422': { $ref: '#/components/responses/SettingsValidationFailed' }
         '503': { $ref: '#/components/responses/SettingsUnavailable' }
-  /api/admin/v1/settings/secrets/{name}/actions/reveal:
-    post:
-      tags: [Admin Settings]
-      operationId: revealRuntimeSecret
-      summary: Reveal one configured runtime secret
-      description: >-
-        Returns plaintext to an authenticated administrator and records an audit event. The JSON
-        request body must be an empty object. Never cache, log, or place the result in a URL. All
-        responses use `Cache-Control: no-store`.
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-        - $ref: '#/components/parameters/RuntimeSecretName'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-      responses:
-        '200':
-          description: Secret plaintext returned for this response only
-          headers:
-            Cache-Control: { $ref: '#/components/headers/NoStore' }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/SecretRevealEnvelope' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
-        '404': { $ref: '#/components/responses/SecretNotFound' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422': { $ref: '#/components/responses/SettingsValidationFailed' }
-        '503': { $ref: '#/components/responses/SettingsUnavailable' }
   /api/admin/v1/orders/export:
     post:
       tags: [Admin Orders]
@@ -2932,6 +2196,13 @@ paths:
               required: [created_from, created_to]
               properties:
                 api_client_id: { type: string, minLength: 1, maxLength: 64 }
+                api_client_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: { type: string, minLength: 1, maxLength: 64 }
+                  description: "Filter export to multiple websites (mutually exclusive with api_client_id)."
+                alipay_account_id: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$' }
                 created_from: { type: string, format: date }
                 created_to: { type: string, format: date }
                 q: { type: string, maxLength: 100 }
@@ -2971,8 +2242,8 @@ paths:
         - name: api_client_id
           in: query
           required: false
-          description: "Restrict results to this site; pagination is bound to the filter."
-          schema: { type: string, minLength: 1, maxLength: 64 }
+          description: "Restrict results to one or more comma-separated site client IDs (max 100); pagination is bound to the canonical filter."
+          schema: { type: string, minLength: 1, maxLength: 6500 }
         - $ref: '#/components/parameters/CreatedFrom'
         - $ref: '#/components/parameters/CreatedTo'
         - $ref: '#/components/parameters/RequestId'
@@ -3022,34 +2293,6 @@ paths:
               schema: { $ref: '#/components/schemas/AdminOrderPageEnvelope' }
         '401': { $ref: '#/components/responses/AdminUnauthorized' }
         '422': { $ref: '#/components/responses/ValidationFailed' }
-        '503': { $ref: '#/components/responses/Unavailable' }
-  /api/admin/v1/orders/by-merchant-no/{merchantOrderNo}:
-    get:
-      tags: [Admin Orders]
-      operationId: getAdministratorOrderByMerchantNumber
-      summary: Read one order by its exact merchant order number
-      description: Uses the instance's configured API client scope without requiring merchant HMAC credentials.
-      security:
-        - AdminSessionCookie: []
-      parameters:
-        - name: api_client_id
-          in: query
-          required: true
-          description: "Site owning this merchant order number; no default site fallback."
-          schema: { type: string, minLength: 1, maxLength: 64 }
-        - $ref: '#/components/parameters/RequestId'
-        - name: merchantOrderNo
-          in: path
-          required: true
-          schema: { $ref: '#/components/schemas/MerchantOrderNumber' }
-      responses:
-        '200':
-          description: Sanitized order detail and immutable event history
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/AdminOrderDetailEnvelope' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '404': { $ref: '#/components/responses/AdminOrderNotFound' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/admin/v1/orders/{orderId}:
     get:
@@ -3157,6 +2400,14 @@ paths:
         - AdminSessionCookie: []
       parameters:
         - $ref: '#/components/parameters/RequestId'
+        - name: provider_account_key
+          in: query
+          required: false
+          description: Optional provider account generation key filter. Defaults to all or active account per server policy.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
         - name: status
           in: query
           required: false
@@ -3229,11 +2480,14 @@ paths:
     post:
       tags: [Ledger Operations]
       operationId: resolveLedgerConflict
-      summary: Apply the one allowed administrator disposition to an open conflict
+      summary: Apply an allowed administrator disposition to an open conflict
       description: |
-        Duplicate external identifiers may use `KEEP_EXISTING`; isolated malformed evidence may
-        use `ACKNOWLEDGE_ISOLATED`. Raw-page variants are confirmed only by repeated signed provider
-        evidence and cannot be resolved by an administrator. Exact operation replay returns HTTP 200.
+        A duplicate external identifier may use `KEEP_EXISTING` when the conflicting copy was
+        isolated. If incompatible copies of the same payment from different sources are already
+        recorded in the ledger, both are retained and `KEEP_EXISTING` cannot clear the conflict.
+        Isolated malformed evidence may use `ACKNOWLEDGE_ISOLATED`. Raw-page variants are confirmed
+        only by repeated signed provider evidence and cannot be resolved by an administrator.
+        Exact operation replay returns HTTP 200.
       x-perpay-requires-same-origin: true
       security:
         - AdminSessionCookie: []
@@ -3557,6 +2811,14 @@ paths:
         - AdminSessionCookie: []
       parameters:
         - $ref: '#/components/parameters/RequestId'
+        - name: provider_account_key
+          in: query
+          required: false
+          description: Optional provider account generation key filter. Defaults to the active provider account when omitted.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
         - name: q
           in: query
           required: false
@@ -3585,7 +2847,7 @@ paths:
           schema:
             type: string
             minLength: 1
-            maxLength: 128
+            maxLength: 2048
             pattern: '^[A-Za-z0-9_-]+$'
       responses:
         '200':
@@ -3656,13 +2918,13 @@ paths:
       operationId: listManualSettlementOrders
       summary: Search eligible orders for an administrator manual settlement
       description: |
-        Read-only discovery; never creates matching candidates or financial facts. Eligibility preserves
-        unpaid/no-basis orders, compatible historical provider ownership and currency, unallocated credit
-        entries, and the absence of an active settlement. Closed/expired unpaid orders remain eligible.
-        Recommended view restricts to equal amounts, prioritizes overlap of the order/amount-slot window
-        with the transaction timestamp interval, then time distance; ties use record time and ID descending.
-        All view uses record time and ID descending. Search happens before pagination, treats percent and
-        underscore literally, and also matches a valid positive decimal amount by exact integer cents.
+        Read-only discovery for eligible unpaid or disputed orders and unallocated credits from a
+        compatible account in the same currency. Closed and expired unpaid orders remain eligible.
+        Recommended view requires both the exact payable amount and a payment timestamp interval
+        overlapping the order's active amount-slot window. All view also includes different amounts
+        and out-of-window credits. Both sort by record time and ID descending. Search happens before
+        pagination, treats percent and underscore literally, and matches positive decimal amounts
+        by exact integer cents.
         Cursors bind this endpoint, context, normalized keyword and view. Results remain live, not snapshots.
       security:
         - AdminSessionCookie: []
@@ -3675,7 +2937,7 @@ paths:
         - name: q
           in: query
           schema: { type: string, maxLength: 100 }
-          description: Literal substring over identifiers and product name (orders) or counterparty (ledger). Notes, financial reasons and raw payloads are not searched.
+          description: Literal substring over order identifiers and product name. Administrative reasons and raw payloads are not searched.
         - name: view
           in: query
           schema: { type: string, enum: [recommended, all] }
@@ -3710,13 +2972,13 @@ paths:
       operationId: listManualSettlementLedgerEntries
       summary: Search eligible ledger-entries for an administrator manual settlement
       description: |
-        Read-only discovery; never creates matching candidates or financial facts. Eligibility preserves
-        unpaid/no-basis orders, compatible historical provider ownership and currency, unallocated credit
-        entries, and the absence of an active settlement. Closed/expired unpaid orders remain eligible.
-        Recommended view restricts to equal amounts, prioritizes overlap of the order/amount-slot window
-        with the transaction timestamp interval, then time distance; ties use record time and ID descending.
-        All view uses record time and ID descending. Search happens before pagination, treats percent and
-        underscore literally, and also matches a valid positive decimal amount by exact integer cents.
+        Read-only discovery for eligible unpaid or disputed orders and unallocated credits from a
+        compatible account in the same currency. Closed and expired unpaid orders remain eligible.
+        Recommended view requires both the exact payable amount and a payment timestamp interval
+        overlapping the order's active amount-slot window. All view also includes different amounts
+        and out-of-window credits. Both sort by record time and ID descending. Search happens before
+        pagination, treats percent and underscore literally, and matches positive decimal amounts
+        by exact integer cents.
         Cursors bind this endpoint, context, normalized keyword and view. Results remain live, not snapshots.
       security:
         - AdminSessionCookie: []
@@ -3729,7 +2991,7 @@ paths:
         - name: q
           in: query
           schema: { type: string, maxLength: 100 }
-          description: Literal substring over identifiers and product name (orders) or counterparty (ledger). Notes, financial reasons and raw payloads are not searched.
+          description: Literal substring over ledger, transaction and order identifiers, counterparty and transaction memo.
         - name: view
           in: query
           schema: { type: string, enum: [recommended, all] }
@@ -3762,10 +3024,12 @@ paths:
     post:
       tags: [Reconciliation]
       operationId: createManualSettlement
-      summary: Explicitly associate a collected credit with an unpaid order
+      summary: Explicitly associate a collected credit with an unpaid or disputed order
       description: |
         The server does not require the credit amount to equal the requested or payable amount.
         The administrator must have independently reviewed sufficient payer evidence.
+        A reason is required for disputed orders or credits previously linked to an order
+        still marked as refunded. Submit the reviewed order version and ledger match count.
       x-perpay-requires-same-origin: true
       security:
         - AdminSessionCookie: []
@@ -3792,40 +3056,6 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '422': { $ref: '#/components/responses/ValidationFailed' }
         '503': { $ref: '#/components/responses/ReconciliationUnavailable' }
-  /api/admin/v1/reconciliation/refunds:
-    post:
-      tags: [Reconciliation]
-      operationId: recordCollectedRefundDebit
-      deprecated: true
-      summary: Retired legacy refund recording endpoint
-      description: |
-        Authenticated, same-origin, CSRF-protected JSON requests with a valid legacy body return
-        HTTP 410 with refund_recording_retired. This endpoint never writes a refund record,
-        ledger posting, order event or notification. Use the administrator-only order refund mark
-        for external refund declarations. Existing refund records and queued notifications retain
-        their original meaning and are not converted into marks.
-      x-perpay-requires-same-origin: true
-      security:
-        - AdminSessionCookie: []
-          AdminCsrfCookie: []
-          AdminCsrfHeader: []
-      parameters:
-        - $ref: '#/components/parameters/RequestId'
-        - $ref: '#/components/parameters/AdminOrigin'
-      requestBody:
-        $ref: '#/components/requestBodies/LinkedFinancialDecision'
-      responses:
-        '410':
-          description: Legacy refund recording has been retired (refund_recording_retired)
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/AdminUnauthorized' }
-        '403': { $ref: '#/components/responses/FinancialWriteForbidden' }
-        '413': { $ref: '#/components/responses/TooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422': { $ref: '#/components/responses/ValidationFailed' }
   /api/admin/v1/webhooks/deliveries:
     get:
       tags: [Notifications]
@@ -3843,11 +3073,12 @@ paths:
         - name: api_client_id
           in: query
           required: false
-          description: "Site ownership filter, included in the pagination cursor scope."
-          schema: { type: string, minLength: 1, maxLength: 64 }
+          description: "One or more comma-separated site client IDs (max 100), included in the pagination cursor scope."
+          schema: { type: string, minLength: 1, maxLength: 6500 }
         - $ref: '#/components/parameters/CreatedFrom'
         - $ref: '#/components/parameters/CreatedTo'
         - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/LatestDeliveryOnly'
         - name: status
           in: query
           required: false
@@ -3892,6 +3123,7 @@ paths:
                 $ref: '#/components/schemas/WebhookDeliveryPageEnvelope'
         '401': { $ref: '#/components/responses/AdminUnauthorized' }
         '422': { $ref: '#/components/responses/ValidationFailed' }
+        '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/WebhookUnavailable' }
   /api/admin/v1/webhooks/deliveries/{deliveryId}:
     get:
@@ -3948,8 +3180,9 @@ paths:
         different input or after the source state changes returns HTTP 409. An already-created
         exact replay remains readable after delivery is disabled or the allowed origin changes;
         only creation of a new generation is constrained by the current configuration.
-        EasyPay success events whose payment confirmation was revoked cannot create a new
-        delivery and return `webhook_payment_confirmation_revoked` (HTTP 409).
+        Payment confirmation events (`PAYMENT_CONFIRMED`, both Native and EasyPay) whose payment
+        confirmation was revoked cannot create a new delivery and return
+        `webhook_payment_confirmation_revoked` (HTTP 409). `PAYMENT_DISPUTED` events remain deliverable.
       x-perpay-requires-same-origin: true
       security:
         - AdminSessionCookie: []
@@ -4157,6 +3390,9 @@ paths:
                 $ref: '#/components/schemas/OrderEnvelope'
         '200':
           description: Exact idempotent replay
+          headers:
+            Location:
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -4167,6 +3403,7 @@ paths:
         '413': { $ref: '#/components/responses/TooLarge' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '422': { $ref: '#/components/responses/OrderValidationFailed' }
+        '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/orders/by-merchant-no/{merchantOrderNo}:
     get:
@@ -4193,10 +3430,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrderEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/orders/{orderId}:
     get:
@@ -4219,17 +3458,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrderEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/orders/{orderId}/actions/close:
     post:
       tags: [Orders]
       operationId: closeOrder
       summary: Close an open checkout
-      description: No request body is accepted. Repeated calls return the current terminal state.
+      description: "Accepts an empty request body or an empty JSON object `{}` (with `Content-Type: application/json`). Repeated calls return the current state (with expired checkouts refreshed to EXPIRED)."
       security:
         - ApiClientId: []
           ApiTimestamp: []
@@ -4239,6 +3480,12 @@ paths:
       parameters:
         - $ref: '#/components/parameters/RequestId'
         - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmptyObjectRequest'
       responses:
         '200':
           description: Current order projection
@@ -4246,10 +3493,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrderEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/events/{eventId}:
     get:
@@ -4276,10 +3527,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/WebhookEventEnvelope'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/WebhookEventNotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/TooLarge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/WebhookUnavailable' }
   /api/public/v1/checkouts/{token}/check:
     post:
@@ -4433,12 +3686,115 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /api/public/v1/checkouts/{token}/assets/{kind}:
+    get:
+      tags: [Checkout]
+      operationId: getPublicCheckoutAsset
+      summary: Serve a custom visual asset for the checkout page
+      description: >-
+        Returns the validated same-origin PNG or WebP asset (`banner`, `background`, or `support_qr`)
+        configured on the order's website or inherited from its bound checkout theme.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^pct1_[A-Za-z0-9_-]{43}$'
+            minLength: 48
+            maxLength: 48
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [banner, background, support_qr]
+        - name: v
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{12}$'
+      responses:
+        '200':
+          description: Static PNG or WebP checkout visual asset
+          content:
+            image/png:
+              schema: { type: string, format: binary }
+            image/webp:
+              schema: { type: string, format: binary }
+        '404':
+          description: The checkout or requested visual asset does not exist.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/public/v1/checkouts/{token}/return:
+    get:
+      tags: [Checkout]
+      operationId: redirectPublicCheckoutReturn
+      summary: Redirect EasyPay payer to the merchant return URL (with signed EasyPay parameters when confirmed)
+      description: >-
+        EasyPay-only endpoint that issues a 302 redirect to the order's verified merchant return URL
+        and appends freshly signed EasyPay callback parameters when confirmed. Native protocol orders
+        do not use this endpoint (returns HTTP 404); buyers on native checkout navigate directly to
+        the configured `return_url` without signed query parameters.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^pct1_[A-Za-z0-9_-]{43}$'
+            minLength: 48
+            maxLength: 48
+      responses:
+        '302':
+          description: Redirect to the verified merchant return URL
+          headers:
+            Location:
+              required: true
+              schema: { type: string, format: uri }
+        '404':
+          description: Checkout is unknown, outside its observation window, or has no return URL.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /api/public/v1/csp-report:
+    post:
+      tags: [Checkout]
+      operationId: ingestCspReport
+      summary: Browser Content-Security-Policy violation report collector
+      description: >-
+        Rate-limited endpoint referenced by the Reporting-Endpoints header to accept browser CSP reports.
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/reports+json:
+            schema: {}
+          application/csp-report:
+            schema: {}
+          application/json:
+            schema: {}
+      responses:
+        '204':
+          description: Report accepted and discarded
+        '429':
+          description: Reporting rate limit exceeded
   /api/v1/system/status:
     get:
       tags:
         - System
       operationId: getSystemStatus
-      summary: Read authenticated instance status
+      summary: Read authenticated site readiness status
       security:
         - ApiClientId: []
           ApiTimestamp: []
@@ -4449,17 +3805,23 @@ paths:
         - $ref: "#/components/parameters/RequestId"
       responses:
         "200":
-          description: System status, including persisted backup health
+          description: Site-scoped order admission and native webhook readiness status
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SiteSystemStatusEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "409":
           $ref: "#/components/responses/Conflict"
         "413":
           $ref: "#/components/responses/TooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/Unavailable"
 
   /api/admin/v1/sites:
     get:
@@ -4749,6 +4111,479 @@ paths:
           $ref: "#/components/responses/SettingsValidationFailed"
         "503":
           $ref: "#/components/responses/SettingsUnavailable"
+  /api/admin/v1/checkout-themes:
+    get:
+      tags:
+        - Admin Settings
+      operationId: listCheckoutThemes
+      summary: List reusable checkout themes
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      responses:
+        "200":
+          description: List of saved checkout themes
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutThemeListEnvelope"
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+    post:
+      tags:
+        - Admin Settings
+      operationId: createCheckoutTheme
+      summary: Create a reusable checkout theme
+      security:
+        - AdminSessionCookie: []
+          AdminCsrfCookie: []
+          AdminCsrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/AdminOrigin"
+      x-perpay-requires-same-origin: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateCheckoutThemeRequest"
+      responses:
+        "201":
+          description: Created checkout theme
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutThemeEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "403":
+          $ref: "#/components/responses/FinancialWriteForbidden"
+        "409":
+          $ref: "#/components/responses/SettingsConflict"
+        "422":
+          $ref: "#/components/responses/SettingsValidationFailed"
+  /api/admin/v1/checkout-themes/{themeId}:
+    get:
+      tags:
+        - Admin Settings
+      operationId: getCheckoutTheme
+      summary: Read a checkout theme
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: themeId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$'
+      responses:
+        "200":
+          description: Checkout theme details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutThemeEnvelope"
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "404":
+          description: Checkout theme not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+    put:
+      tags:
+        - Admin Settings
+      operationId: updateCheckoutTheme
+      summary: Update a checkout theme and optionally sync bound websites
+      security:
+        - AdminSessionCookie: []
+          AdminCsrfCookie: []
+          AdminCsrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/AdminOrigin"
+        - name: themeId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$'
+      x-perpay-requires-same-origin: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateCheckoutThemeRequest"
+      responses:
+        "200":
+          description: Updated checkout theme
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutThemeMutationEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "403":
+          $ref: "#/components/responses/FinancialWriteForbidden"
+        "404":
+          description: Checkout theme not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          $ref: "#/components/responses/SettingsConflict"
+        "422":
+          $ref: "#/components/responses/SettingsValidationFailed"
+    delete:
+      tags:
+        - Admin Settings
+      operationId: deleteCheckoutTheme
+      summary: Delete a checkout theme and unbind websites
+      security:
+        - AdminSessionCookie: []
+          AdminCsrfCookie: []
+          AdminCsrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/AdminOrigin"
+        - name: themeId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$'
+      x-perpay-requires-same-origin: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision]
+              properties:
+                revision:
+                  type: integer
+                  minimum: 0
+      responses:
+        "200":
+          description: Deleted checkout theme summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutThemeDeleteEnvelope"
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "403":
+          $ref: "#/components/responses/FinancialWriteForbidden"
+        "404":
+          description: Checkout theme not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          $ref: "#/components/responses/SettingsConflict"
+  /api/admin/v1/checkout-themes/{themeId}/sync-preview:
+    get:
+      tags:
+        - Admin Settings
+      operationId: previewCheckoutThemeSync
+      summary: List bound websites and the visual settings that synchronization will replace
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: themeId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$'
+      responses:
+        "200":
+          description: Current revision and per-site changes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutThemeSyncPreviewEnvelope"
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "404":
+          description: Checkout theme not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /api/admin/v1/checkout-themes/{themeId}/sync:
+    post:
+      tags:
+        - Admin Settings
+      operationId: syncCheckoutTheme
+      summary: Sync a checkout theme to all bound websites
+      security:
+        - AdminSessionCookie: []
+          AdminCsrfCookie: []
+          AdminCsrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/AdminOrigin"
+        - name: themeId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$'
+      x-perpay-requires-same-origin: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, preview_token]
+              properties:
+                revision:
+                  type: integer
+                  minimum: 0
+                preview_token:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+      responses:
+        "200":
+          description: Synced checkout theme result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutThemeMutationEnvelope"
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "403":
+          $ref: "#/components/responses/FinancialWriteForbidden"
+        "404":
+          description: Checkout theme not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          $ref: "#/components/responses/SettingsConflict"
+  /api/admin/v1/checkout-assets/{ownerType}/{ownerId}:
+    get:
+      tags:
+        - Admin Settings
+      operationId: getAdminCheckoutAssetVersions
+      summary: Read visual asset versions for a website, theme, or defaults owner
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: ownerType
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [site, theme, defaults]
+        - name: ownerId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+      responses:
+        "200":
+          description: Asset version map
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutAssetVersionsEnvelope"
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "404":
+          description: Owner not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /api/admin/v1/checkout-assets/{ownerType}/{ownerId}/{kind}:
+    get:
+      tags:
+        - Admin Settings
+      operationId: getAdminCheckoutAsset
+      summary: Serve a checkout visual asset for admin preview
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: ownerType
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [site, theme, defaults]
+        - name: ownerId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [banner, background, support_qr]
+        - name: v
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{12}$'
+      responses:
+        "200":
+          description: Static PNG or WebP asset
+          content:
+            image/png:
+              schema: { type: string, format: binary }
+            image/webp:
+              schema: { type: string, format: binary }
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "404":
+          description: Asset not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+    put:
+      tags:
+        - Admin Settings
+      operationId: uploadAdminCheckoutAsset
+      summary: Upload or replace a checkout visual asset (PNG or static WebP)
+      description: Publishes immediately. Check the owner's own version even when a theme asset is visible.
+      security:
+        - AdminSessionCookie: []
+          AdminCsrfCookie: []
+          AdminCsrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/AdminOrigin"
+        - $ref: "#/components/parameters/ExpectedCheckoutAssetVersion"
+        - name: ownerType
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [site, theme, defaults]
+        - name: ownerId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [banner, background, support_qr]
+      x-perpay-requires-same-origin: true
+      requestBody:
+        required: true
+        content:
+          image/png:
+            schema: { type: string, format: binary }
+          image/webp:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Saved checkout asset metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutAssetMetadataEnvelope"
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "403":
+          $ref: "#/components/responses/FinancialWriteForbidden"
+        "404":
+          description: Owner not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          $ref: "#/components/responses/CheckoutAssetConflict"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/SettingsValidationFailed"
+    delete:
+      tags:
+        - Admin Settings
+      operationId: deleteAdminCheckoutAsset
+      summary: Delete a checkout visual asset
+      security:
+        - AdminSessionCookie: []
+          AdminCsrfCookie: []
+          AdminCsrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/AdminOrigin"
+        - $ref: "#/components/parameters/ExpectedCheckoutAssetVersion"
+        - name: ownerType
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [site, theme, defaults]
+        - name: ownerId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [banner, background, support_qr]
+      x-perpay-requires-same-origin: true
+      responses:
+        "204":
+          description: Asset deleted
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "403":
+          $ref: "#/components/responses/FinancialWriteForbidden"
+        "404":
+          description: Owner not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          $ref: "#/components/responses/CheckoutAssetConflict"
+        "422":
+          $ref: "#/components/responses/SettingsValidationFailed"
   /api/admin/v1/settings/site-defaults:
     get:
       tags:
@@ -5300,7 +5135,7 @@ paths:
               $ref: "#/components/schemas/IntegrationExportRequest"
       responses:
         "200":
-          description: A complete UTF-8 .env file for the selected Demo protocol, including current credentials.
+          description: A complete UTF-8 .env file for the selected Demo protocol, including current credentials (and `PERPAY_WEBHOOK_KEY_ID` when exporting `native`).
           headers:
             Cache-Control:
               $ref: "#/components/headers/NoStore"
@@ -5815,6 +5650,8 @@ paths:
                 $ref: "#/components/schemas/ErrorEnvelope"
         "422":
           $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "503":
           $ref: "#/components/responses/Unavailable"
   /api/admin/v1/sites/{clientId}/work-items/summary:
@@ -6239,6 +6076,7 @@ paths:
                 - created_from
                 - created_to
               properties:
+                alipay_account_id: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$' }
                 created_from:
                   type: string
                   format: date
@@ -6353,7 +6191,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/OrderEnvelope"
+                $ref: "#/components/schemas/AdminTestPaymentOrderEnvelope"
         "201":
           description: Test order created
           headers:
@@ -6363,7 +6201,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/OrderEnvelope"
+                $ref: "#/components/schemas/AdminTestPaymentOrderEnvelope"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -6388,51 +6226,6 @@ paths:
           $ref: "#/components/responses/UnsupportedMediaType"
         "422":
           $ref: "#/components/responses/ValidationFailed"
-        "503":
-          $ref: "#/components/responses/Unavailable"
-  /api/admin/v1/sites/{clientId}/orders/by-merchant-no/{merchantOrderNo}:
-    get:
-      tags:
-        - Admin Orders
-      operationId: siteGetAdministratorOrderByMerchantNumber
-      summary: 本站：Read one order by its exact merchant order number
-      description: Uses the instance's configured API client scope without requiring
-        merchant HMAC credentials.
-      security:
-        - AdminSessionCookie: []
-      parameters:
-        - name: clientId
-          in: path
-          required: true
-          schema:
-            type: string
-        - $ref: "#/components/parameters/RequestId"
-        - name: merchantOrderNo
-          in: path
-          required: true
-          schema:
-            $ref: "#/components/schemas/MerchantOrderNumber"
-      responses:
-        "200":
-          description: Sanitized order detail and immutable event history
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AdminOrderDetailEnvelope"
-        "401":
-          $ref: "#/components/responses/AdminUnauthorized"
-        "404":
-          description: "订单不存在，或不属于当前业务网站。"
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-        "409":
-          description: 请求范围不匹配或资源不存在
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
         "503":
           $ref: "#/components/responses/Unavailable"
   /api/admin/v1/sites/{clientId}/orders/{orderId}:
@@ -6748,6 +6541,7 @@ paths:
         - $ref: "#/components/parameters/CreatedFrom"
         - $ref: "#/components/parameters/CreatedTo"
         - $ref: "#/components/parameters/RequestId"
+        - $ref: '#/components/parameters/LatestDeliveryOnly'
         - name: status
           in: query
           required: false
@@ -6821,6 +6615,8 @@ paths:
                 $ref: "#/components/schemas/ErrorEnvelope"
         "422":
           $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "503":
           $ref: "#/components/responses/WebhookUnavailable"
   /api/admin/v1/sites/{clientId}/webhooks/deliveries/{deliveryId}:
@@ -6919,8 +6715,9 @@ paths:
         replay remains readable after delivery is disabled or the allowed origin
         changes; only creation of a new generation is constrained by the current
         configuration.
-        EasyPay success events whose payment confirmation was revoked cannot create a new
-        delivery and return `webhook_payment_confirmation_revoked` (HTTP 409).
+        Payment confirmation events (`PAYMENT_CONFIRMED`, both Native and EasyPay) whose payment
+        confirmation was revoked cannot create a new delivery and return
+        `webhook_payment_confirmation_revoked` (HTTP 409). `PAYMENT_DISPUTED` events remain deliverable.
       x-perpay-requires-same-origin: true
       security:
         - AdminSessionCookie: []
@@ -7376,14 +7173,13 @@ paths:
       operationId: siteListManualSettlementLedgerEntries
       summary: 本站：Search eligible ledger-entries for an administrator manual settlement
       description: >
-        Read-only discovery; never creates matching candidates or financial facts.
-        Eligibility preserves unpaid/no-basis orders, compatible historical
-        provider ownership and currency, unallocated credit entries, and the
-        absence of an active settlement. Closed/expired unpaid orders remain
-        eligible. Recommended view restricts to equal amounts, prioritizes overlap
-        of the order/amount-slot window with the transaction timestamp interval,
-        then time distance; ties use record time and ID descending. All view uses
-        record time and ID descending. Search happens before pagination, treats
+        Read-only discovery for eligible unpaid or disputed orders and unallocated
+        credits from a compatible account in the same currency. Closed and expired
+        unpaid orders remain eligible. Recommended view requires both the exact
+        payable amount and a payment timestamp interval overlapping the order's
+        active amount-slot window. All view also includes different amounts
+        and out-of-window credits. Both sort by record time and ID descending.
+        Search happens before pagination, treats
         percent and underscore literally, and also matches a valid positive
         decimal amount by exact integer cents. Cursors bind this endpoint,
         context, normalized keyword and view. Results remain live, not snapshots.
@@ -7407,9 +7203,7 @@ paths:
           schema:
             type: string
             maxLength: 100
-          description: Literal substring over identifiers and product name (orders) or
-            counterparty (ledger). Notes, financial reasons and raw payloads are
-            not searched.
+          description: Literal substring over ledger, transaction and order identifiers, counterparty and transaction memo.
         - name: view
           in: query
           schema:
@@ -7473,11 +7267,13 @@ paths:
       tags:
         - Reconciliation
       operationId: siteCreateManualSettlement
-      summary: 本站：Explicitly associate a collected credit with an unpaid order
+      summary: 本站：Explicitly associate a collected credit with an unpaid or disputed order
       description: >
         The server does not require the credit amount to equal the requested or
         payable amount. The administrator must have independently reviewed
-        sufficient payer evidence.
+        sufficient payer evidence. A reason is required for disputed orders or credits
+        previously linked to an order still marked as refunded. Submit the reviewed
+        order version and ledger match count.
       x-perpay-requires-same-origin: true
       security:
         - AdminSessionCookie: []
@@ -7597,6 +7393,11 @@ paths:
           schema:
             type: string
             maxLength: 128
+        - name: accepting_orders
+          in: query
+          description: 按接单状态筛选网站，先筛选再分页。省略时返回所有状态。
+          schema:
+            type: boolean
         - name: range
           in: query
           schema:
@@ -7634,36 +7435,21 @@ paths:
               schema:
                 type: object
                 required:
-                  - period
-                  - max_confirmed_amount_cents
                   - data
                   - page
                 properties:
-                  period:
-                    type: object
-                    description: 本次响应采用的 Asia/Shanghai 自然日区间，首尾均包含，包含今天；空页同样返回。金额按付款确认时间统计，不扣除退款或费用。
-                    required:
-                      - from
-                      - to
-                    properties:
-                      from:
-                        type: string
-                        format: date
-                      to:
-                        type: string
-                        format: date
-                  max_confirmed_amount_cents:
-                    type: integer
-                    minimum: 0
-                    description: 相同 period 内所有未删除网站的区间实收最大值，包含暂停接单或关闭通知的网站，不受搜索、游标或分页影响；无实收时为 0，空页同样返回。
                   total_confirmed_amount_cents:
                     type: integer
                     minimum: 0
-                    description: 相同 period 内所有未删除网站的区间实收合计，包含暂停接单或关闭通知的网站，不受搜索、游标或分页影响；无实收时为 0，空页同样返回。
+                    description: 相同周期内所有未删除网站的区间实收合计，不受筛选或分页影响。无实收时为 0，空页同样返回。
                   total_sites:
                     type: integer
                     minimum: 0
-                    description: 当前所有未删除网站的总数，不受搜索、游标或分页影响；空页同样返回。
+                    description: 当前所有未删除网站的总数，不受筛选或分页影响。空页同样返回。
+                  total_accepting_sites:
+                    type: integer
+                    minimum: 0
+                    description: 当前所有未删除且接单中的网站总数，不受筛选或分页影响。
                   data:
                     type: array
                     items:
@@ -7731,23 +7517,28 @@ webhooks:
       summary: Receive a signed payment-order event
       description: |
         PerPay sends the exact persisted event payload as the request body. The signature value is
-        `v1=` followed by lowercase hexadecimal HMAC-SHA256 over these LF-separated UTF-8 fields:
+        `v1=` followed by lowercase hexadecimal HMAC-SHA256 using the **base64url-decoded raw bytes**
+        of the site's `webhook_secret` over these LF-separated UTF-8 fields:
         `perpay:webhook:v1`, key ID, Unix epoch timestamp in milliseconds, delivery ID, event ID,
         attempt number, and the lowercase SHA-256 digest of the body. Recipients should select the
-        secret by key ID, verify the signature over the raw body before parsing JSON, and make event
-        handling idempotent because an unknown outcome may be retried.
+        secret by key ID, decode it from unpadded base64url into 32 raw bytes, verify the signature
+        over the raw body before parsing JSON, and make event handling idempotent because an unknown
+        outcome may be retried.
 
-        A delivery is acknowledged only by HTTP 200, an absent or `identity` Content-Encoding,
-        `application/json` optionally followed by `charset=utf-8`, and the exact strict ACK object
-        below. Redirects are not followed and any additional ACK field is rejected.
+        A delivery is acknowledged by HTTP 200, an absent/identity or supported compressed
+        Content-Encoding (`gzip`, `deflate`, `br`, `zstd` bounded to 16 KiB decompressed),
+        `application/json` (optionally with `charset=utf-8` or `charset="utf-8"`), and the exact
+        strict ACK object below. Redirects are not followed and any additional ACK field is rejected.
 
         Network and TLS certificate errors, HTTP 201-204, all 3xx, 401, 403, 404, 408,
-        409, 419, 422, 425, 429 and 5xx are retried using the configured backoff and attempt
-        limit. Invalid HTTP 200 ACKs are also retried, except unsupported Content-Encoding.
+        409, 419, 422, 425, 429 and 5xx (including >16 KiB error pages) are retried using the
+        configured backoff and attempt limit (respecting clamped `Retry-After` on 429/503/3xx).
+        Invalid HTTP 200 ACKs and unsupported/corrupt Content-Encoding are also retried.
         Certificate verification remains strict on every retry. HTTP 410 means the recipient
         explicitly refuses delivery and is not retried. Origin or address policy violations,
-        including `target_address_forbidden` and `webhook_target_not_allowed`, remain permanent
-        failures. Exhausted retries enter dead letter; retry does not guarantee delivery.
+        including `target_address_forbidden` and `webhook_target_invalid`, and revoked payment
+        confirmations (`payment_confirmation_revoked`) remain permanent failures. Exhausted retries
+        enter dead letter; retry does not guarantee delivery.
       security:
         - WebhookSignature: []
       parameters:
@@ -7796,7 +7587,8 @@ components:
       in: header
       name: X-PerPay-Signature
       description: |
-        Lowercase hexadecimal HMAC-SHA256 over these LF-separated UTF-8 fields:
+        Lowercase hexadecimal HMAC-SHA256 using the **base64url-decoded raw bytes** (32 bytes)
+        of the site's `api_secret` over these LF-separated UTF-8 fields:
         `PERPAY-HMAC-SHA256`, `v1`, uppercase method, canonical origin-form target,
         timestamp, nonce, client ID, and lowercase SHA-256 body digest. Query names are
         unique and sorted in the canonical target. The secret is never sent with a request.
@@ -7805,7 +7597,8 @@ components:
       in: header
       name: X-PerPay-Webhook-Signature
       description: |
-        `v1=` plus lowercase hexadecimal HMAC-SHA256 of the outbound webhook canonical
+        `v1=` plus lowercase hexadecimal HMAC-SHA256 using the **base64url-decoded raw bytes**
+        (32 bytes) of the site's `webhook_secret` over the outbound webhook canonical
         fields documented on the OpenAPI webhook operation. This uses the dedicated webhook
         secret, never the API client secret or administrator password.
     AdminSessionCookie:
@@ -7839,6 +7632,12 @@ components:
         type: string
         const: no-store
   parameters:
+    LatestDeliveryOnly:
+      name: latest_only
+      in: query
+      required: false
+      description: Return only the most recent generation for each event and target. Status and date filters apply to that generation.
+      schema: { type: boolean, default: false }
     CreatedFrom:
       name: created_from
       in: query
@@ -7864,12 +7663,12 @@ components:
       required: true
       schema:
         $ref: '#/components/schemas/ResourceId'
-    HistoryArchiveId:
-      name: archiveId
-      in: path
+    ExpectedCheckoutAssetVersion:
+      name: expected_version
+      in: query
       required: true
-      schema:
-        $ref: '#/components/schemas/ResourceId'
+      description: Use the own version from the asset list, or none when this owner has no override. A stale write leaves the asset unchanged.
+      schema: { type: string, pattern: '^(none|[0-9a-f]{12})$' }
     AdminOrigin:
       name: Origin
       in: header
@@ -7880,12 +7679,6 @@ components:
       schema:
         type: string
         format: uri
-    RuntimeSecretName:
-      name: name
-      in: path
-      required: true
-      schema:
-        $ref: '#/components/schemas/RuntimeSecretName'
     CandidateId:
       name: candidateId
       in: path
@@ -8240,10 +8033,7 @@ components:
         - "http_status"
         - "details"
         - "changes"
-        - "event_hash"
-        - "previous_hash"
         - "context_fingerprint"
-        - "remote_address_hash"
         - "related_events"
         - "related_activity_available"
       properties:
@@ -8376,19 +8166,7 @@ components:
           type: "array"
           items:
             $ref: "#/components/schemas/AuditChange"
-        event_hash:
-          type:
-            - "string"
-            - "null"
-        previous_hash:
-          type:
-            - "string"
-            - "null"
         context_fingerprint:
-          type:
-            - "string"
-            - "null"
-        remote_address_hash:
           type:
             - "string"
             - "null"
@@ -8444,9 +8222,6 @@ components:
         - "write_failures"
         - "last_flush_at"
         - "last_error_code"
-        - "spool_last_import_at"
-        - "spool_failures"
-        - "spool_gap_count"
       properties:
         state:
           type: "string"
@@ -8475,17 +8250,6 @@ components:
           type:
             - "string"
             - "null"
-        spool_last_import_at:
-          type:
-            - "string"
-            - "null"
-          format: "date-time"
-        spool_failures:
-          type: "integer"
-          minimum: 0
-        spool_gap_count:
-          type: "integer"
-          minimum: 0
     AuditMetadata:
       type: "object"
       additionalProperties: false
@@ -8602,8 +8366,8 @@ components:
             - "API_CLIENT"
         site_id:
           type: "string"
-          maxLength: 128
-          description: "Historical website ID; unassociated selects only records without a recorded website association."
+          maxLength: 13000
+          description: "One or more comma-separated historical website IDs (max 100); unassociated selects records without a recorded website association."
         source_address:
           type: "string"
           maxLength: 128
@@ -8620,6 +8384,9 @@ components:
           type: "string"
           maxLength: 100
           description: "Literal search across event/action/actor/subject/request/activity/site IDs, recorded site names, source IPs and route templates. Does not search raw bodies."
+        deduplicate_http:
+          type: "boolean"
+          description: "When true, omits HTTP activity rows that already emitted one or more core audit events."
     SiteCollection:
       type: object
       additionalProperties: false
@@ -8925,11 +8692,18 @@ components:
     ManualSettlementRecommendation:
       type: object
       additionalProperties: false
-      required: [amount_match, time_window_overlap, time_distance_milliseconds]
+      required: [amount_match, time_window_overlap, time_distance_milliseconds, order_version, order_payment_status, ledger_match_count]
       properties:
         amount_match: { type: boolean }
         time_window_overlap: { type: boolean }
         time_distance_milliseconds: { type: integer, minimum: 0 }
+        order_version: { type: integer, minimum: 1 }
+        order_payment_status: { type: string, enum: [UNPAID, DISPUTED] }
+        ledger_match_count: { type: integer, minimum: 0 }
+        previous_refund_order_ids:
+          type: array
+          items: { type: string }
+          description: Previously linked orders that still have an external refund mark. Present only when a review reason is required for this history.
     ManualSettlementOrderCandidate:
       type: object
       additionalProperties: false
@@ -9091,22 +8865,25 @@ components:
     SystemAnalytics:
       type: object
       additionalProperties: false
-      required: [range_days, from, to, orders, confirmations, notifications, pending, daily]
+      required: [orders, confirmations, notifications, pending, daily]
       properties:
-        range_days: { type: integer, enum: [7, 30, 90] }
-        from: { type: string, format: date-time, description: Inclusive Beijing midnight boundary serialized in UTC. }
-        to: { type: string, format: date-time, description: Exclusive Beijing midnight boundary serialized in UTC. }
         orders:
           type: object
           additionalProperties: false
-          required: [created, unpaid, confirmed, disputed, closed, expired]
+          required: [created, unpaid, confirmed, disputed, ever_confirmed, current_received_amount_cents]
           properties:
             created: { type: integer, minimum: 0 }
             unpaid: { type: integer, minimum: 0 }
             confirmed: { type: integer, minimum: 0 }
             disputed: { type: integer, minimum: 0 }
-            closed: { type: integer, minimum: 0 }
-            expired: { type: integer, minimum: 0 }
+            ever_confirmed:
+              type: integer
+              minimum: 0
+              description: 时间窗口内新建且曾确认过收款的订单数（包含当前有效确认与后续转为争议的订单）。
+            current_received_amount_cents:
+              type: integer
+              minimum: 0
+              description: 时间窗口内创建且目前仍为已确认的订单实收合计。每单只计一次，未扣除线下退款标记。
         confirmations:
           type: object
           additionalProperties: false
@@ -9125,11 +8902,9 @@ components:
         pending:
           type: object
           additionalProperties: false
-          required: [orders, exceptions, conflicts, notifications]
+          required: [orders, notifications]
           properties:
             orders: { type: integer, minimum: 0 }
-            exceptions: { type: integer, minimum: 0 }
-            conflicts: { type: [integer, 'null'], minimum: 0, description: "Null for site-scoped analytics because shared ledger conflicts have no site attribution." }
             notifications: { type: integer, minimum: 0 }
         daily:
           type: array
@@ -9157,7 +8932,13 @@ components:
       additionalProperties: false
       required: [operation_id, type]
       properties:
-        api_client_id: { type: string, description: "Captured site filter; part of operation idempotency." }
+        api_client_id: { type: string, description: "Captured single-site filter; part of operation idempotency." }
+        api_client_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { type: string }
+          description: "Captured multi-site filter (mutually exclusive with api_client_id); part of operation idempotency."
         operation_id: { $ref: '#/components/schemas/ResourceId' }
         type: { $ref: '#/components/schemas/AdminWorkItemTypeFilter' }
         resource_id:
@@ -9178,6 +8959,10 @@ components:
           required: [operation_id, type, ignored_count]
           properties:
             api_client_id: { type: string, description: "Site captured by this bulk operation." }
+            api_client_ids:
+              type: array
+              items: { type: string }
+              description: "Canonical sorted websites captured by this bulk operation when multiple sites are filtered."
             operation_id: { $ref: '#/components/schemas/ResourceId' }
             type: { $ref: '#/components/schemas/AdminWorkItemTypeFilter' }
             ignored_count: { type: integer, minimum: 0 }
@@ -9195,7 +8980,13 @@ components:
       additionalProperties: false
       required: [operation_id, items]
       properties:
-        api_client_id: { type: string, description: "Captured site filter; part of operation idempotency." }
+        api_client_id: { type: string, description: "Captured single-site filter; part of operation idempotency." }
+        api_client_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { type: string }
+          description: "Captured multi-site filter (mutually exclusive with api_client_id); part of operation idempotency."
         operation_id: { $ref: '#/components/schemas/ResourceId' }
         items:
           type: array
@@ -9213,6 +9004,10 @@ components:
           required: [operation_id, type, ignored_count, items]
           properties:
             api_client_id: { type: string, description: "Site captured by this selection operation." }
+            api_client_ids:
+              type: array
+              items: { type: string }
+              description: "Canonical sorted websites captured by this selection operation when multiple sites are filtered."
             operation_id: { $ref: '#/components/schemas/ResourceId' }
             type: { type: string, enum: [ALL] }
             ignored_count: { type: integer, minimum: 0 }
@@ -9255,10 +9050,17 @@ components:
     AdminRefundMarkRequest:
       type: object
       additionalProperties: false
-      required: [operation_id, version, marked]
+      required: [operation_id, version, order_version, payment_match_id, marked]
       properties:
         operation_id: { $ref: '#/components/schemas/ResourceId' }
         version: { type: integer, minimum: 0, maximum: 9007199254740990 }
+        order_version:
+          type: integer
+          minimum: 1
+          description: Version of the order reviewed when opening the refund dialog.
+        payment_match_id:
+          $ref: '#/components/schemas/ResourceId'
+          description: Match from the latest PAYMENT_CONFIRMED event, including the last reversed match on a disputed order. Stale order, match or mark returns 409 on first submission.
         marked: { type: boolean }
         note: { type: string, maxLength: 500, description: Optional administrator-only note of at most 500 Unicode characters; trimmed. Line breaks and tabs are allowed; other control characters are rejected. }
     AdminRefundMarkEnvelope:
@@ -9680,6 +9482,10 @@ components:
           type: integer
           minimum: 0
           description: Newly created orders queued for targeted reconsideration.
+        unpaid_orders:
+          type: integer
+          minimum: 0
+          description: Open unpaid orders currently waiting for customer payment.
         continuation_pending:
           type: boolean
           description: True while a bounded compensation sweep still has work to continue.
@@ -9737,170 +9543,32 @@ components:
           type: integer
           minimum: 0
           description: Deliveries currently pending, leased, or waiting for retry.
+        queued_deliveries:
+          type: integer
+          minimum: 0
+          description: Deliveries currently in PENDING status waiting for initial dispatch.
+        leased_deliveries:
+          type: integer
+          minimum: 0
+          description: Deliveries currently in LEASED status being dispatched.
+        retry_wait_deliveries:
+          type: integer
+          minimum: 0
+          description: Deliveries currently in RETRY_WAIT status waiting for retry backoff.
         dead_letters:
           type: integer
           minimum: 0
           description: Latest-generation dead letters that have no administrative successor.
-    HistoryArchiveSummary:
+    MaintenanceHealth:
       type: object
       additionalProperties: false
-      required: [archive_id, created_at, before, schema_version, size_bytes, sha256, order_count, ledger_count, status, deleted_at]
+      required: [status, operation]
       properties:
-        archive_id: { $ref: '#/components/schemas/ResourceId' }
-        created_at:
-          type: integer
-          minimum: 0
-          description: 创建时间，Unix 毫秒。
-        before:
-          type: integer
-          minimum: 0
-          description: 归档截止时间，Unix 毫秒，不含该时刻。离线命令的日期按北京时间零点计算。
-        schema_version:
-          type: integer
-          minimum: 1
-        size_bytes:
-          type: integer
-          minimum: 0
-        sha256: { $ref: '#/components/schemas/Sha256Fingerprint' }
-        order_count:
-          type: integer
-          minimum: 0
-        ledger_count:
-          type: integer
-          minimum: 0
-        status:
-          type: string
-          enum: [AVAILABLE, DELETED]
-        deleted_at:
-          type: [integer, 'null']
-          minimum: 0
-          description: 确认删除的时间，Unix 毫秒；尚未删除时为 null。
-        deletion_pending:
-          type: boolean
-          description: 删除已经确认，但归档文件仍待清理。列表应显示“删除待完成”并提供重试删除。
-    ArchiveOrderSummary:
-      type: object
-      additionalProperties: false
-      required: [order_id, merchant_order_no, site_id, site_name, product_name, requested_amount_cents, payable_amount_cents, received_amount_cents, payment_status, refund_status, created_at, updated_at]
-      properties:
-        order_id: { $ref: '#/components/schemas/ResourceId' }
-        merchant_order_no: { type: string }
-        site_id: { type: string }
-        site_name: { type: string }
-        product_name: { type: string }
-        requested_amount_cents: { type: integer, minimum: 1 }
-        payable_amount_cents: { type: integer, minimum: 1 }
-        received_amount_cents: { type: [integer, 'null'], minimum: 0 }
-        payment_status: { $ref: '#/components/schemas/PaymentStatus' }
-        refund_status:
-          type: string
-          enum: [NONE, PARTIAL, FULL]
-        created_at:
-          type: integer
-          minimum: 0
-          description: 订单创建时间，Unix 毫秒。
-        updated_at:
-          type: integer
-          minimum: 0
-          description: 订单最后更新时间，Unix 毫秒。
-    HistoryArchiveRecord:
-      type: object
-      additionalProperties: false
-      required: [table, key, data]
-      properties:
-        table:
-          type: string
-          description: 原始业务表名。
-        key:
-          type: string
-          description: 记录在归档中的唯一键。
-        data:
-          type: object
-          additionalProperties: true
-          description: 归档时保存的字段；采集正文已解压并展开。
-    HistoryArchiveListEnvelope:
-      type: object
-      additionalProperties: false
-      required: [data]
-      properties:
-        data:
-          type: array
-          items: { $ref: '#/components/schemas/HistoryArchiveSummary' }
-    HistoryArchiveEnvelope:
-      type: object
-      additionalProperties: false
-      required: [data]
-      properties:
-        data: { $ref: '#/components/schemas/HistoryArchiveSummary' }
-    HistoryArchiveOrdersEnvelope:
-      type: object
-      additionalProperties: false
-      required: [data]
-      properties:
-        data:
-          type: object
-          additionalProperties: false
-          required: [archive, orders, next_cursor]
-          properties:
-            archive: { $ref: '#/components/schemas/HistoryArchiveSummary' }
-            orders:
-              type: array
-              maxItems: 100
-              items: { $ref: '#/components/schemas/ArchiveOrderSummary' }
-            next_cursor:
-              type: [string, 'null']
-              format: uuid
-    HistoryArchiveRecordsEnvelope:
-      type: object
-      additionalProperties: false
-      required: [data]
-      properties:
-        data:
-          type: object
-          additionalProperties: false
-          required: [archive, tables, records, next_cursor]
-          properties:
-            archive: { $ref: '#/components/schemas/HistoryArchiveSummary' }
-            tables:
-              type: array
-              description: 此归档中有记录的全部数据表及其记录数量，不受当前筛选影响。
-              items:
-                type: object
-                additionalProperties: false
-                required: [table, count]
-                properties:
-                  table: { type: string }
-                  count: { type: integer, minimum: 1 }
-            records:
-              type: array
-              maxItems: 50
-              items: { $ref: '#/components/schemas/HistoryArchiveRecord' }
-            next_cursor:
-              type: [string, 'null']
-              pattern: '^\d{1,15}$'
-    ArchivedOrderEnvelope:
-      type: object
-      additionalProperties: false
-      required: [data]
-      properties:
-        data:
-          type: object
-          additionalProperties: false
-          required: [order, records]
-          properties:
-            order: { $ref: '#/components/schemas/ArchiveOrderSummary' }
-            records:
-              type: array
-              items: { $ref: '#/components/schemas/HistoryArchiveRecord' }
-    DeleteHistoryArchiveRequest:
-      type: object
-      additionalProperties: false
-      required: [expected_sha256]
-      properties:
-        expected_sha256: { $ref: '#/components/schemas/Sha256Fingerprint' }
+        status: { type: string, enum: [maintenance, maintenance_failed] }
+        operation: { type: string, enum: [RESTORE] }
     MaintenanceKind:
       type: string
-      enum: [BACKUP, RESTORE, DELETE_BACKUP, ARCHIVE]
+      enum: [BACKUP, RESTORE, DELETE_BACKUP]
     MaintenanceRequest:
       oneOf:
         - type: object
@@ -9909,17 +9577,6 @@ components:
           properties:
             operation_id: { type: string, format: uuid }
             kind: { type: string, const: BACKUP }
-        - type: object
-          additionalProperties: false
-          required: [operation_id, kind, before]
-          properties:
-            operation_id: { type: string, format: uuid }
-            kind: { type: string, const: ARCHIVE }
-            before:
-              type: string
-              format: date
-              pattern: '^\d{4}-\d{2}-\d{2}$'
-              description: 有效且不晚于今天的四位年份日期，按北京时间零点截止，不含当天。
         - type: object
           additionalProperties: false
           required: [operation_id, kind, name, expected_sha256]
@@ -9940,14 +9597,13 @@ components:
       type: object
       additionalProperties: false
       properties:
-        archive_id: { type: string, format: uuid }
         backup_name: { type: string }
         safety_backup_name:
           type: string
           description: 恢复前保存的副本，长期保留，由管理员手动删除。
         requires_login:
           type: boolean
-          description: 恢复使原管理员会话失效，发起者读取结果后需重新登录。
+          description: 仅在恢复发起者的旧会话回执中表示需要重新登录。恢复成败以任务状态为准。
     MaintenanceJob:
       type: object
       additionalProperties: false
@@ -10005,6 +9661,11 @@ components:
       additionalProperties: false
       required: [name, created_at, size_bytes, sha256, safety_backup]
       properties:
+        schema_version: { type: [integer, 'null'], minimum: 1 }
+        restore_status:
+          type: string
+          enum: [candidate, incompatible, foreign_instance, uninitialized, unreadable]
+          description: 文件元数据初筛。候选文件在暂停服务之前还需通过摘要、数据库完整性、实例与部署密钥检查。
         name:
           type: string
           description: 备份文件名，不包含目录。
@@ -10074,6 +9735,10 @@ components:
         status:
           type: string
           enum: [disabled, healthy, unhealthy, unavailable]
+        source_status:
+          type: string
+          enum: [ready, missing, empty, uninitialized, unreadable, uninitialized_backup, first_backup_overdue]
+          description: 已挂载源数据库及首次有效快照的状态。
         last_attempt_at:
           type: [integer, 'null']
           minimum: 0
@@ -10198,12 +9863,46 @@ components:
       additionalProperties: false
       required: [data]
       properties:
-        data: { $ref: '#/components/schemas/OfficialUpdate' }
+        data:
+          oneOf:
+            - { $ref: '#/components/schemas/OfficialUpdate' }
+            - { $ref: '#/components/schemas/OfficialUpdateDisabled' }
+    OfficialUpdateDisabled:
+      type: object
+      additionalProperties: false
+      required: [status, current_version, checked_at, reason]
+      properties:
+        status:
+          type: string
+          enum: [disabled]
+          description: 当前运行环境未启用官方在线更新检查
+        current_version: { type: string, pattern: '^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$', maxLength: 64 }
+        checked_at:
+          type: string
+          format: date-time
+          description: 服务端返回禁用状态的时间
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: 未启用在线更新检查的原因说明
     OfficialUpdate:
       type: object
       additionalProperties: false
       required: [status, current_version, latest_version, release_url, published_at, checked_at]
       properties:
+        breaking_changes:
+          type: string
+          maxLength: 2000
+          description: 所选 GitHub Release 明确标注的破坏性变更，不根据版本号猜测
+        upgrade_notes:
+          type: string
+          maxLength: 2000
+          description: 所选 GitHub Release 的升级或迁移说明
+        release_notes:
+          type: string
+          maxLength: 4000
+          description: 所选 GitHub Release 的其余变更摘要，不含可执行脚本
         status:
           type: string
           enum: [update_available, up_to_date, ahead]
@@ -10216,71 +9915,6 @@ components:
           type: string
           format: date-time
           description: 服务端实际读取官方版本的时间，缓存命中不会改变此时间
-    SelfUpdateStatusEnvelope:
-      type: object
-      additionalProperties: false
-      required: [data]
-      properties:
-        data: { $ref: '#/components/schemas/SelfUpdateStatus' }
-    SelfUpdateStatus:
-      type: object
-      additionalProperties: false
-      required: [enabled, unavailable_reason, current_version, can_backup, active_job, latest_job]
-      properties:
-        enabled: { type: boolean }
-        unavailable_reason:
-          type: [string, 'null']
-          enum: [demo_read_only, not_configured, unreachable, null]
-        current_version: { type: string, maxLength: 64 }
-        can_backup: { type: boolean }
-        active_job:
-          oneOf:
-            - { $ref: '#/components/schemas/UpdateExecutionJob' }
-            - { type: 'null' }
-        latest_job:
-          oneOf:
-            - { $ref: '#/components/schemas/UpdateExecutionJob' }
-            - { type: 'null' }
-    SelfUpdateApplyRequest:
-      type: object
-      additionalProperties: false
-      required: [operation_id, target_version]
-      properties:
-        operation_id: { type: string, format: uuid }
-        target_version:
-          type: string
-          minLength: 1
-          maxLength: 64
-          pattern: '^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
-        create_backup:
-          type: boolean
-          default: true
-    SelfUpdateJobEnvelope:
-      type: object
-      additionalProperties: false
-      required: [data]
-      properties:
-        data: { $ref: '#/components/schemas/UpdateExecutionJob' }
-    UpdateExecutionJob:
-      type: object
-      additionalProperties: false
-      required: [id, target_version, previous_version, status, stage, message, backup_name, rolled_back, started_at, finished_at, error]
-      properties:
-        id: { type: string, format: uuid }
-        target_version: { type: string, maxLength: 64 }
-        previous_version: { type: string, maxLength: 64 }
-        status:
-          type: string
-          enum: [QUEUED, RUNNING, SUCCEEDED, FAILED]
-        stage:
-          type: string
-          enum: [queued, backing_up, pulling, stopping_backup, recreating_app, verifying_health, recreating_backup, rolling_back, completed, failed]
-        message: { type: string }
-        backup_name: { type: [string, 'null'] }
-        rolled_back: { type: boolean }
-        started_at: { type: integer }
-        finished_at: { type: [integer, 'null'] }
-        error: { type: [string, 'null'] }
     AdminSessionEnvelope:
       type: object
       additionalProperties: false
@@ -10436,18 +10070,10 @@ components:
         - revision
         - payment_revision
         - updated_at
-        - completion
-        - collection
-        - provider
-        - application_public_key
-        - application_key_fingerprint
-        - pending_application_key
-        - provider_generations
+        - collection_policy
         - advanced
         - backup
         - display
-        - secrets
-        - site_mode
       properties:
         admin_access:
           $ref: "#/components/schemas/AdminAccess"
@@ -10457,211 +10083,18 @@ components:
         payment_revision:
           type: integer
           minimum: 0
-          description: Changes only when collection or provider settings affect payment processing.
+          description: Changes only when collection policy or account configuration affects payment processing.
         updated_at:
           type: string
           format: date-time
-        completion:
-          $ref: "#/components/schemas/SettingsCompletion"
-        collection:
-          anyOf:
-            - $ref: "#/components/schemas/CollectionSettings"
-            - type: "null"
-        provider:
-          anyOf:
-            - $ref: "#/components/schemas/ProviderSettings"
-            - type: "null"
-        application_public_key:
-          type:
-            - string
-            - "null"
-          pattern: ^[A-Za-z0-9+/]+={0,2}$
-          description: Single-line Base64-encoded SPKI application public key for upload to the provider console. It is derived from the encrypted application private key and is not secret.
-        application_key_fingerprint:
-          anyOf:
-            - $ref: "#/components/schemas/Sha256Fingerprint"
-            - type: "null"
-        pending_application_key:
-          description: A durable replacement not yet used to sign requests; null when none exists.
-          anyOf:
-            - $ref: "#/components/schemas/PendingApplicationKey"
-            - type: "null"
-        provider_generations:
-          type: array
-          items:
-            $ref: "#/components/schemas/ProviderGeneration"
-        notifications:
-          $ref: "#/components/schemas/NotificationSettings"
-          deprecated: true
+        collection_policy:
+          $ref: "#/components/schemas/CollectionPolicyRequest"
         advanced:
           $ref: "#/components/schemas/AdvancedSettings"
         backup:
           $ref: "#/components/schemas/BackupSettings"
         display:
           $ref: "#/components/schemas/DisplaySettings"
-        secrets:
-          $ref: "#/components/schemas/RuntimeSecretMetadataMap"
-        collection_policy:
-          $ref: "#/components/schemas/CollectionPolicyRequest"
-        site_mode:
-          type: boolean
-          const: true
-          description: "Instance settings always use the multi-site model. Site policies and business secret metadata belong to their websites."
-    SettingsCompletion:
-      type: object
-      additionalProperties: false
-      required:
-        - complete
-        - application_key
-        - collection
-        - provider
-        - next_step
-      properties:
-        complete:
-          type: boolean
-          description: True when provider and collection are configured. API credentials are managed separately and are not required for instance setup.
-        application_key:
-          type: boolean
-          description: Whether the encrypted application private key and uploadable public key exist.
-        collection:
-          type: boolean
-        provider:
-          type: boolean
-        api:
-          type: boolean
-          deprecated: true
-        notifications:
-          type: boolean
-          deprecated: true
-        next_step:
-          type:
-            - string
-            - "null"
-          enum:
-            - GENERATE_APPLICATION_KEY
-            - CONFIGURE_PROVIDER
-            - CONFIGURE_COLLECTION
-            - GENERATE_API_KEY
-            - null
-          description: First incomplete required instance configuration step. GENERATE_API_KEY is retained for compatibility but is no longer emitted. Null means configuration is complete; payment readiness must still be checked through `/readyz` or the administrator system-status endpoint.
-        sites:
-          type: boolean
-          description: "At least one non-deleted site exists. Does not gate the shared payment engine."
-    CollectionSettings:
-      type: object
-      additionalProperties: false
-      required:
-        - code_payload
-      properties:
-        code_payload:
-          type: string
-          minLength: 8
-          x-perpay-max-utf8-bytes: 2331
-          description: Original Alipay collection link on qr.alipay.com (HTTP or HTTPS, case-insensitive). Format validation does not verify the recipient account.
-        order_ttl_seconds:
-          type: integer
-          minimum: 60
-          maximum: 1800
-          deprecated: true
-        amount_offset_maximum_cents:
-          type: integer
-          minimum: 1
-          maximum: 99
-          deprecated: true
-        amount_reuse_cooldown_seconds:
-          type: integer
-          minimum: 60
-          maximum: 3600
-          description: Amount reuse cooldown after checkout closure or effective expiry. Defaults to 600 seconds; it does not extend the payment window.
-          deprecated: true
-    ProviderSettings:
-      type: object
-      additionalProperties: false
-      required:
-        - environment
-        - app_id
-        - platform_public_key
-        - provider_account_key
-      properties:
-        environment:
-          type: string
-          enum:
-            - PRODUCTION
-            - SANDBOX
-        app_id:
-          type: string
-          pattern: ^[A-Za-z0-9._-]{1,64}$
-        platform_public_key:
-          type: string
-          description: Saved Alipay platform public key in PEM form, returned to authenticated administrators for editing. Never an application private key.
-        provider_account_key:
-          type: string
-          description: Internal immutable account-generation identifier; not a provider credential.
-        timeout_milliseconds:
-          type: integer
-          minimum: 1000
-          maximum: 120000
-          deprecated: true
-        scan_interval_seconds:
-          type: integer
-          minimum: 5
-          maximum: 3600
-          description: Normal wait after a completed scan when no payable orders or tail observation remain. New setup defaults to 30 seconds.
-          deprecated: true
-        minimum_scan_interval_seconds:
-          type: integer
-          minimum: 5
-          maximum: 3600
-          description: Minimum delay after a scan completes, including manual requests. Must not exceed the active interval. Omitted updates preserve the existing value.
-          deprecated: true
-        active_scan_interval_seconds:
-          type: integer
-          minimum: 5
-          maximum: 3600
-          description: Wait after a completed scan while an unexpired OPEN/UNPAID order exists for the active account, or a closed/expired UNPAID order remains within max(60 seconds, safety_lag_seconds plus this interval) of its end time. Must not exceed scan_interval_seconds. Omitted in legacy update requests to use scan_interval_seconds for both intervals. New setup defaults to 8 seconds (60 seconds when idle). Existing configurations retain their previous interval for both modes. Provider cooldowns and catch-up scheduling still apply.
-          deprecated: true
-        safety_lag_seconds:
-          type: integer
-          minimum: 5
-          maximum: 300
-          description: Skip the newest provider transactions for this many seconds while they stabilize.
-          deprecated: true
-        maximum_success_age_seconds:
-          type: integer
-          minimum: 10
-          maximum: 86400
-          deprecated: true
-    ProviderGeneration:
-      type: object
-      additionalProperties: false
-      required: [provider_account_key, app_id, environment, activated_at, active]
-      properties:
-        provider_account_key:
-          type: string
-          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
-        app_id: { type: string, pattern: '^[A-Za-z0-9._-]{1,64}$' }
-        environment: { type: string, enum: [PRODUCTION, SANDBOX] }
-        activated_at: { type: string, format: date-time }
-        active: { type: boolean }
-    NotificationSettings:
-      type: object
-      additionalProperties: false
-      required:
-        - enabled
-        - allowed_origin
-        - timeout_milliseconds
-        - maximum_attempts
-        - retry_base_seconds
-        - retry_maximum_seconds
-      properties:
-        enabled: { type: boolean }
-        allowed_origin:
-          type: [string, 'null']
-          format: uri
-        timeout_milliseconds: { type: integer, minimum: 1000, maximum: 30000 }
-        maximum_attempts: { type: integer, minimum: 1, maximum: 100 }
-        retry_base_seconds: { type: integer, minimum: 1, maximum: 3600 }
-        retry_maximum_seconds: { type: integer, minimum: 1, maximum: 86400 }
     AdvancedSettings:
       type: object
       additionalProperties: false
@@ -10679,37 +10112,7 @@ components:
           description: How long a newly created checkout remains readable after reaching a terminal state.
     DashboardChartType:
       type: string
-      enum: [AREA, BAR, LINE]
-    DashboardWorkItemsLayout:
-      type: string
-      enum: [STACKED, SIDE_BY_SIDE]
-      default: STACKED
-      description: Controls whether the pending work items panel occupies its own full-width row (STACKED) or appears alongside recent orders on wide screens (SIDE_BY_SIDE).
-    DashboardSections:
-      type: object
-      additionalProperties: false
-      required:
-        - summary_cards
-        - trend
-        - site_overview
-        - work_items
-        - recent_orders
-      properties:
-        summary_cards:
-          type: boolean
-          description: Shows the top KPI summary cards on the overview page.
-        trend:
-          type: boolean
-          description: Shows the payment trend chart and daily calendar panel on the overview page.
-        site_overview:
-          type: boolean
-          description: Shows the per-site overview panel on the global overview page.
-        work_items:
-          type: boolean
-          description: Shows the pending work items card on the overview page.
-        recent_orders:
-          type: boolean
-          description: Shows the recent orders card on the overview page.
+      enum: [AREA, BAR, CUMULATIVE]
     SystemName:
       type: string
       minLength: 1
@@ -10719,22 +10122,12 @@ components:
       type: object
       additionalProperties: false
       required:
+        - system_name
+        - checkout_not_found_detail
         - dashboard_chart_type
       properties:
         system_name:
           $ref: "#/components/schemas/SystemName"
-        checkout_help_url:
-          type:
-            - string
-            - "null"
-          description: Optional public HTTPS help link (at most 2048 UTF-8 bytes); omit to preserve, null to clear.
-          maxLength: 2048
-          deprecated: true
-        checkout_show_product_name:
-          type: boolean
-          default: true
-          description: Shows the product name on checkout pages; order APIs and notification payloads are unchanged.
-          deprecated: true
         checkout_not_found_detail:
           type:
             - string
@@ -10743,10 +10136,6 @@ components:
           description: Optional custom description shown on the 404 checkout page when no order is found; null uses the built-in default copy.
         dashboard_chart_type:
           $ref: "#/components/schemas/DashboardChartType"
-        dashboard_sections:
-          $ref: "#/components/schemas/DashboardSections"
-        dashboard_work_items_layout:
-          $ref: "#/components/schemas/DashboardWorkItemsLayout"
     BackupSettings:
       type: object
       additionalProperties: false
@@ -10757,23 +10146,6 @@ components:
     RuntimeSecretName:
       type: string
       enum: [api_secret, provider_private_key, provider_public_key, webhook_secret]
-    RuntimeSecretMetadataMap:
-      type: object
-      additionalProperties: false
-      required:
-        - provider_private_key
-        - provider_public_key
-      properties:
-        api_secret:
-          $ref: "#/components/schemas/RuntimeSecretMetadata"
-          deprecated: true
-        provider_private_key:
-          $ref: "#/components/schemas/RuntimeSecretMetadata"
-        provider_public_key:
-          $ref: "#/components/schemas/RuntimeSecretMetadata"
-        webhook_secret:
-          $ref: "#/components/schemas/RuntimeSecretMetadata"
-          deprecated: true
     RuntimeSecretMetadata:
       type: object
       additionalProperties: false
@@ -10792,72 +10164,6 @@ components:
           type: [integer, 'null']
           minimum: 0
           description: Unix epoch milliseconds; null when the secret is not configured.
-    CollectionSettingsRequest:
-      type: object
-      properties:
-        revision:
-          type: integer
-          minimum: 0
-          maximum: 9007199254740991
-        code_payload:
-          type: string
-      required:
-        - revision
-        - code_payload
-      additionalProperties: false
-    ProviderSettingsRequest:
-      type: object
-      properties:
-        revision:
-          type: integer
-          minimum: 0
-          maximum: 9007199254740991
-        environment:
-          type: string
-          enum:
-            - PRODUCTION
-          default: PRODUCTION
-          description: Only live Alipay applications using the production gateway are supported.
-        app_id:
-          type: string
-          pattern: ^[A-Za-z0-9._-]{1,64}$
-        private_key:
-          type: string
-          minLength: 1
-          maxLength: 16384
-        platform_public_key:
-          type: string
-          minLength: 1
-          maxLength: 16384
-      required:
-        - revision
-        - app_id
-      additionalProperties: false
-    NotificationSettingsRequest:
-      type: object
-      additionalProperties: false
-      required:
-        - revision
-        - enabled
-        - timeout_milliseconds
-        - maximum_attempts
-        - retry_base_seconds
-        - retry_maximum_seconds
-      properties:
-        revision: { type: integer, minimum: 0 }
-        enabled: { type: boolean }
-        allowed_origin:
-          type: string
-          format: uri
-          description: Required when enabled; must be a public HTTPS origin without a port.
-        timeout_milliseconds: { type: integer, minimum: 1000, maximum: 30000 }
-        maximum_attempts: { type: integer, minimum: 1, maximum: 100 }
-        retry_base_seconds: { type: integer, minimum: 1, maximum: 3600 }
-        retry_maximum_seconds:
-          type: integer
-          minimum: 1
-          maximum: 86400
-          description: Must not be less than `retry_base_seconds`.
     AdvancedSettingsRequest:
       type: object
       additionalProperties: false
@@ -10881,19 +10187,9 @@ components:
       properties:
         system_name:
           $ref: "#/components/schemas/SystemName"
-        checkout_help_url:
-          type:
-            - string
-            - "null"
-          description: Optional public HTTPS help link (at most 2048 UTF-8 bytes); omit to preserve, null to clear.
-          maxLength: 2048
-          deprecated: true
         revision:
           type: integer
           minimum: 0
-        checkout_show_product_name:
-          type: boolean
-          deprecated: true
         checkout_not_found_detail:
           type:
             - string
@@ -10902,10 +10198,6 @@ components:
           description: Optional custom description shown on the 404 checkout page; omit to preserve, null or empty string to restore default copy.
         dashboard_chart_type:
           $ref: "#/components/schemas/DashboardChartType"
-        dashboard_sections:
-          $ref: "#/components/schemas/DashboardSections"
-        dashboard_work_items_layout:
-          $ref: "#/components/schemas/DashboardWorkItemsLayout"
     BackupSettingsRequest:
       type: object
       additionalProperties: false
@@ -11010,22 +10302,6 @@ components:
               pattern: '^[A-Za-z0-9+/]+={0,2}$'
               description: Single-line Base64-encoded SPKI application public key.
             fingerprint: { $ref: '#/components/schemas/Sha256Fingerprint' }
-    SecretRevealEnvelope:
-      type: object
-      additionalProperties: false
-      required: [data]
-      properties:
-        data:
-          type: object
-          additionalProperties: false
-          required: [name, value]
-          properties:
-            name: { $ref: '#/components/schemas/RuntimeSecretName' }
-            value:
-              type: string
-              minLength: 1
-              maxLength: 16384
-              description: Plaintext returned only by this audited response.
     AdminOrderPageEnvelope:
       type: object
       additionalProperties: false
@@ -11245,6 +10521,7 @@ components:
         - refund_mark_history
         - eligible_from
         - notification
+        - latest_notification
         - events
         - reconciliation
         - created_at
@@ -11307,6 +10584,18 @@ components:
           format: date-time
         notification:
           $ref: "#/components/schemas/OrderNotification"
+        latest_notification:
+          type: [object, 'null']
+          additionalProperties: false
+          description: 按订单版本选取当前协议应通知的最近事件及其最新投递，未配置或尚无适用事件时为 null。
+          required: [event_type, status, completed_at]
+          properties:
+            event_type: { type: string, enum: [PAYMENT_CONFIRMED, PAYMENT_DISPUTED, REFUND_UPDATED] }
+            status: { type: string, enum: [UNMATERIALIZED, PENDING, LEASED, RETRY_WAIT, ACKNOWLEDGED, DEAD_LETTER] }
+            completed_at:
+              type: [string, 'null']
+              format: date-time
+              description: 送达或最终失败的时间。
         events:
           type: array
           items:
@@ -11441,6 +10730,27 @@ components:
           type: integer
           minimum: 1
           maximum: 10000
+    AdminTestPaymentOrderEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/AdminTestPaymentOrder'
+    AdminTestPaymentOrder:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/OrderFields'
+        - type: object
+          required:
+            - alipay_account_id
+            - alipay_account_name
+          properties:
+            alipay_account_id:
+              type: [string, 'null']
+            alipay_account_name:
+              type: [string, 'null']
+      unevaluatedProperties: false
     OrderEnvelope:
       type: object
       additionalProperties: false
@@ -11450,7 +10760,11 @@ components:
           $ref: '#/components/schemas/Order'
     Order:
       type: object
-      additionalProperties: false
+      allOf:
+        - $ref: '#/components/schemas/OrderFields'
+      unevaluatedProperties: false
+    OrderFields:
+      type: object
       required:
         - order_id
         - merchant_order_no
@@ -11521,14 +10835,6 @@ components:
         version:
           type: integer
           minimum: 1
-        alipay_account_id:
-          type:
-            - string
-            - "null"
-        alipay_account_name:
-          type:
-            - string
-            - "null"
     OrderNotification:
       type: object
       additionalProperties: false
@@ -11600,6 +10906,10 @@ components:
         id: { type: string, format: uuid }
         state: { type: string, enum: [WAITING, SCANNING, RECONCILING, COMPLETED, FAILED] }
         requested_at: { type: string, format: date-time }
+        covered_until:
+          type: string
+          format: date-time
+          description: End of the latest completed normal statement window observed by this check. A pending check may still be waiting for the requested payment time.
         retry_after_seconds: { type: integer, minimum: 0 }
     PublicCheckoutEnvelope:
       type: object
@@ -11626,13 +10936,44 @@ components:
               required: [name, help_url, show_product_name]
               description: "Current display settings of the order's site; never used as payment evidence."
               properties:
-                desktop_layout: { type: string, enum: [split, card, compact] }
+                theme_mode: { type: string, enum: [system, light, dark] }
+                desktop_layout: { type: string, enum: [split, showcase, terminal, cashier, banner, card, compact, receipt] }
+                split_reverse: { type: boolean }
                 brand_accent: { type: string, enum: [default, alipay, emerald, indigo, violet, rose, amber] }
+                brand_color: { type: [string, 'null'], pattern: '^#[0-9a-fA-F]{6}$' }
+                brand_secondary_color: { type: [string, 'null'], pattern: '^#[0-9a-fA-F]{6}$' }
+                bg_color_light: { type: [string, 'null'], pattern: '^#[0-9a-fA-F]{6}$' }
+                bg_color_dark: { type: [string, 'null'], pattern: '^#[0-9a-fA-F]{6}$' }
+                surface_style: { type: string, enum: [clean, tinted, gradient, mesh, grid, dots] }
+                card_style: { type: string, enum: [elevated, bordered, glass, flat] }
+                card_width: { type: string, enum: [narrow, standard, wide] }
+                density: { type: string, enum: [compact, comfortable, spacious] }
+                corner_style: { type: string, enum: [sharp, rounded, soft] }
+                font_style: { type: string, enum: [sans, serif, mono] }
+                amount_emphasis: { type: string, enum: [standard, hero] }
+                button_style: { type: string, enum: [solid, gradient, soft, outline] }
+                button_pill: { type: boolean }
                 logo_version: { type: [string, 'null'], pattern: '^[0-9a-f]{12}$' }
+                logo_shape: { type: string, enum: [rounded, circle, wide] }
+                qr_dot_style: { type: string, enum: [square, rounded] }
+                qr_center_badge: { type: string, enum: [none, alipay, logo] }
+                qr_frame_style: { type: string, enum: [minimal, accent, standee] }
+                qr_fg_color: { type: [string, 'null'], pattern: '^#[0-9a-fA-F]{6}$' }
+                qr_size: { type: string, enum: [sm, md, lg] }
+                bg_blur: { type: integer, minimum: 0, maximum: 24 }
+                bg_overlay: { type: integer, minimum: 0, maximum: 80 }
+                banner_height: { type: string, enum: [sm, md, lg] }
+                banner_align: { type: string, enum: [left, center] }
+                custom_css: { type: [string, 'null'], maxLength: 4000 }
+                banner_version: { type: [string, 'null'], pattern: '^[0-9a-f]{12}$' }
+                background_version: { type: [string, 'null'], pattern: '^[0-9a-f]{12}$' }
+                support_qr_version: { type: [string, 'null'], pattern: '^[0-9a-f]{12}$' }
+                support_qr_label: { type: [string, 'null'], maxLength: 30 }
                 locale: { type: string, enum: [auto, zh-CN, zh-TW, en] }
                 show_locale_toggle: { type: boolean }
                 auto_return_seconds: { type: [integer, 'null'], minimum: 3, maximum: 30 }
                 name: { type: string, minLength: 1, maxLength: 128 }
+                subtitle: { type: [string, 'null'], maxLength: 60 }
                 help_url: { type: [string, 'null'] }
                 help_label: { type: [string, 'null'], maxLength: 24 }
                 show_brand: { type: boolean }
@@ -11649,6 +10990,33 @@ components:
                 payment_instructions: { type: [string, 'null'], maxLength: 200 }
                 adjustment_hint: { type: [string, 'null'], maxLength: 200 }
                 notice: { type: [string, 'null'], maxLength: 200 }
+                notice_tone: { type: string, enum: [info, warning, danger, success] }
+                trust_badges:
+                  type: array
+                  maxItems: 3
+                  items: { type: string, maxLength: 20 }
+                pay_heading: { type: [string, 'null'], maxLength: 32 }
+                query_button_label: { type: [string, 'null'], maxLength: 24 }
+                footer_text: { type: [string, 'null'], maxLength: 120 }
+                highlights:
+                  type: array
+                  maxItems: 5
+                  items: { type: string, maxLength: 60 }
+                faq:
+                  type: array
+                  maxItems: 4
+                  items:
+                    $ref: '#/components/schemas/CheckoutFaqItem'
+                confirmed_guide:
+                  anyOf:
+                    - $ref: '#/components/schemas/CheckoutConfirmedGuide'
+                    - type: 'null'
+                summary_blocks:
+                  type: array
+                  items: { type: string, enum: [notice, order_meta, breakdown, highlights, trust_badges, faq] }
+                payment_blocks:
+                  type: array
+                  items: { type: string, enum: [header, amount, qr, instructions, actions] }
                 confirmed_detail: { type: [string, 'null'], maxLength: 200 }
                 expired_detail: { type: [string, 'null'], maxLength: 200 }
                 disputed_detail: { type: [string, 'null'], maxLength: 200 }
@@ -11727,7 +11095,7 @@ components:
     ManualSettlementRequest:
       type: object
       additionalProperties: false
-      required: [financial_operation_id, order_id, ledger_entry_id]
+      required: [financial_operation_id, order_id, ledger_entry_id, order_version, ledger_match_count]
       properties:
         financial_operation_id:
           allOf:
@@ -11743,10 +11111,24 @@ components:
             Optional administrator note. Omitted, null, empty and whitespace-only values
             are stored as null and share the same idempotent request. Nonempty notes
             must be trimmed and contain no Unicode control characters. Reconfirming a
-            disputed order requires a nonempty review reason; refunded orders cannot
-            be reconfirmed. Each new confirmation retains earlier matches and reversals.
+            disputed order or reusing a credit with previous_refund_order_ids requires
+            a nonempty review reason. Refunded orders cannot be reconfirmed.
+            Each new confirmation retains earlier matches and reversals.
         order_id: { $ref: '#/components/schemas/ResourceId' }
         ledger_entry_id: { $ref: '#/components/schemas/ResourceId' }
+        order_version:
+          type: integer
+          minimum: 1
+          description: Order version reviewed by the administrator. A changed version returns 409 on first submission.
+        ledger_match_count:
+          type: integer
+          minimum: 0
+          description: Copy from the selected recommendation. A changed association history returns 409 on first submission. Successful retries replay the original operation.
+        previous_refund_order_ids:
+          type: array
+          items: { $ref: '#/components/schemas/ResourceId' }
+          default: []
+          description: Copy from the selected recommendation. If the set of previously linked orders with a refund mark has changed, review the credit again.
     LedgerConflictType:
       type: string
       enum:
@@ -12308,13 +11690,15 @@ components:
       allOf:
         - $ref: '#/components/schemas/AdminLedgerFacts'
         - type: object
-          required: [ledger_entry_id, external_event_id, provider_account_key, app_id, environment, raw_event_id, semantic_fingerprint, state, created_at, updated_at]
+          required: [ledger_entry_id, external_event_id, provider_account_key, app_id, environment, alipay_account_id, alipay_account_name, raw_event_id, semantic_fingerprint, state, created_at, updated_at]
           properties:
             ledger_entry_id: { $ref: '#/components/schemas/ResourceId' }
             external_event_id: { type: string, minLength: 1, maxLength: 256 }
             provider_account_key: { type: string, minLength: 1, maxLength: 128 }
             app_id: { type: string, minLength: 1, maxLength: 128 }
             environment: { type: string, enum: [PRODUCTION, SANDBOX] }
+            alipay_account_id: { type: [string, 'null'], maxLength: 128 }
+            alipay_account_name: { type: [string, 'null'], maxLength: 128 }
             raw_event_id: { $ref: '#/components/schemas/ResourceId' }
             semantic_fingerprint: { $ref: '#/components/schemas/Sha256Fingerprint' }
             state: { $ref: '#/components/schemas/AdminLedgerEntryState' }
@@ -12346,10 +11730,14 @@ components:
         - $ref: "#/components/schemas/AdminLedgerGroupFields"
         - type: object
           required:
+            - manual_settlement_allowed
             - sources
             - matches
             - conflicts
           properties:
+            manual_settlement_allowed:
+              type: boolean
+              description: Whether the requested source entry can be reviewed for manual settlement. Order and website eligibility are checked separately.
             sources:
               type: array
               minItems: 1
@@ -12703,11 +12091,21 @@ components:
         - schema
         - event_id
         - event_type
+        - financial_operation_id
         - order_id
         - merchant_order_no
         - product_name
         - note
+        - requested_amount_cents
+        - payable_amount_cents
+        - received_amount_cents
+        - currency
+        - payment_status
+        - payment_basis
+        - refund_status
+        - event_details
         - order_version
+        - occurred_at
       properties:
         schema:
           type: string
@@ -12715,7 +12113,7 @@ components:
         event_id: { $ref: '#/components/schemas/ResourceId' }
         event_type:
           type: string
-          description: Current values include PAYMENT_CONFIRMED, PAYMENT_DISPUTED, and REFUND_UPDATED.
+          description: Current values emitted by PerPay are PAYMENT_CONFIRMED and PAYMENT_DISPUTED. Consumers must ignore unknown future event types cleanly.
         financial_operation_id:
           $ref: '#/components/schemas/ResourceId'
         order_id: { $ref: '#/components/schemas/ResourceId' }
@@ -12869,6 +12267,11 @@ components:
               description: Latest delivery for the event and target, independent of pagination. Writes still revalidate eligibility.
             redelivery_blocked_reason:
               $ref: '#/components/schemas/WebhookRedeliveryBlockedReason'
+            last_http_status:
+              type: [integer, 'null']
+              minimum: 100
+              maximum: 599
+              description: 最近一次已完成投递尝试的对端 HTTP 状态码；尚无响应时为 null。
             order_summary:
               anyOf:
                 - { $ref: '#/components/schemas/OrderIdentitySummary' }
@@ -12883,9 +12286,10 @@ components:
             target:
               type: object
               additionalProperties: false
-              required: [format, url_fingerprint]
+              required: [format, target_url, url_fingerprint]
               properties:
                 format: { type: string, enum: [NATIVE_JSON_V1, EPAY_V1, EPAY_V2] }
+                target_url: { $ref: '#/components/schemas/NotifyUrl' }
                 url_fingerprint: { $ref: '#/components/schemas/Sha256Fingerprint' }
       unevaluatedProperties: false
     WebhookDeliveryPageEnvelope:
@@ -12989,7 +12393,7 @@ components:
     WebhookRedeliveryBlockedReason:
       type: [string, 'null']
       enum: [payment_confirmation_revoked, null]
-      description: 原易支付付款确认已撤销时禁止重发成功通知；null 表示仍需按最新投递状态及网站通知配置判断是否可重发。
+      description: 原付款确认（含原生 `PAYMENT_CONFIRMED` 与易支付）已撤销时禁止重试或重发成功通知；`PAYMENT_DISPUTED` 不受此限；null 表示仍需按最新投递状态及网站通知配置判断是否可操作。
     OrderWebhookDeliveryPageEnvelope:
       type: object
       additionalProperties: false
@@ -13246,7 +12650,6 @@ components:
         - epay_revision_conflict
         - epay_secret_missing
         - epay_not_configured
-        - epay_order_conflict
         - audit_event_not_found
         - audit_query_unavailable
         - alipay_account_not_found
@@ -13256,20 +12659,19 @@ components:
         - alipay_account_in_use
         - alipay_account_app_conflict
         - alipay_account_not_configured
-        - alipay_settings_moved
         - site_collection_required
         - site_collection_invalid
         - admin_ip_not_allowed
         - admin_operation_conflict
         - refund_mark_version_conflict
         - refund_mark_not_allowed
-        - refund_recording_retired
         - work_item_not_found
         - work_item_ended
         - amount_slots_exhausted
         - api_authentication_failed
         - api_client_invalid
         - api_nonce_replayed
+        - api_rate_limited
         - asset_not_found
         - auth_rate_limited
         - backup_list_unavailable
@@ -13287,6 +12689,13 @@ components:
         - checkout_code_not_found
         - checkout_logo_not_found
         - checkout_not_found
+        - checkout_theme_not_found
+        - checkout_theme_revision_conflict
+        - checkout_theme_limit_exceeded
+        - checkout_asset_not_found
+        - checkout_asset_invalid
+        - checkout_asset_version_conflict
+        - checkout_asset_owner_not_found
         - csrf_invalid
         - duplicate_json_key
         - event_not_found
@@ -13318,12 +12727,6 @@ components:
         - order_already_expired
         - order_close_not_allowed
         - order_archived
-        - archive_not_found
-        - archive_deleted
-        - archive_changed
-        - archive_empty
-        - archive_order_not_found
-        - archive_delete_pending
         - origin_not_allowed
         - password_unchanged
         - current_password_incorrect
@@ -13342,7 +12745,6 @@ components:
         - return_url_invalid
         - return_url_not_allowed
         - route_not_found
-        - secret_not_found
         - session_invalid
         - settings_not_configured
         - settings_revision_conflict
@@ -13351,16 +12753,12 @@ components:
         - system_not_configured
         - system_not_ready
         - unsupported_media_type
-        - update_check_rate_limited
         - update_check_unavailable
-        - self_update_unavailable
-        - update_in_progress
         - validation_failed
         - webhook_delivery_not_found
         - webhook_delivery_state_conflict
         - webhook_payment_confirmation_revoked
         - webhook_disabled
-        - webhook_event_not_found
         - webhook_operation_conflict
         - webhook_signing_key_rollback
         - webhook_signing_key_unavailable
@@ -13378,7 +12776,6 @@ components:
         - site_order_limit_exceeded
         - site_secret_missing
         - demo_read_only
-        - site_settings_moved
     ErrorEnvelope:
       type: object
       additionalProperties: false
@@ -13435,11 +12832,27 @@ components:
         display:
           type: object
           properties:
+            checkout_theme_id:
+              type:
+                - string
+                - "null"
+              pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$'
+              default: null
+            checkout_theme_mode:
+              type: string
+              enum: [system, light, dark]
+              default: system
             checkout_name:
               type: string
               minLength: 1
               maxLength: 40
               pattern: ^[^\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+$
+            checkout_subtitle:
+              type:
+                - string
+                - "null"
+              maxLength: 60
+              default: null
             checkout_help_url:
               anyOf:
                 - type: string
@@ -13448,9 +12861,17 @@ components:
               type: string
               enum:
                 - split
+                - showcase
+                - terminal
+                - cashier
+                - banner
                 - card
                 - compact
+                - receipt
               default: split
+            checkout_split_reverse:
+              type: boolean
+              default: false
             checkout_brand_accent:
               type: string
               enum:
@@ -13462,11 +12883,126 @@ components:
                 - rose
                 - amber
               default: default
+            checkout_brand_color:
+              type:
+                - string
+                - "null"
+              pattern: '^#[0-9a-fA-F]{6}$'
+              default: null
+            checkout_brand_secondary_color:
+              type:
+                - string
+                - "null"
+              pattern: '^#[0-9a-fA-F]{6}$'
+              default: null
+            checkout_bg_color_light:
+              type:
+                - string
+                - "null"
+              pattern: '^#[0-9a-fA-F]{6}$'
+              default: null
+            checkout_bg_color_dark:
+              type:
+                - string
+                - "null"
+              pattern: '^#[0-9a-fA-F]{6}$'
+              default: null
+            checkout_surface_style:
+              type: string
+              enum: [clean, tinted, gradient, mesh, grid, dots]
+              default: clean
+            checkout_card_style:
+              type: string
+              enum: [elevated, bordered, glass, flat]
+              default: elevated
+            checkout_card_width:
+              type: string
+              enum: [narrow, standard, wide]
+              default: standard
+            checkout_density:
+              type: string
+              enum: [compact, comfortable, spacious]
+              default: comfortable
+            checkout_corner_style:
+              type: string
+              enum: [sharp, rounded, soft]
+              default: rounded
+            checkout_font_style:
+              type: string
+              enum: [sans, serif, mono]
+              default: sans
+            checkout_amount_emphasis:
+              type: string
+              enum: [standard, hero]
+              default: standard
+            checkout_button_style:
+              type: string
+              enum: [solid, gradient, soft, outline]
+              default: solid
+            checkout_button_pill:
+              type: boolean
+              default: false
             checkout_logo_png_base64:
               type:
                 - string
                 - "null"
               maxLength: 32768
+              default: null
+            checkout_logo_shape:
+              type: string
+              enum: [rounded, circle, wide]
+              default: rounded
+            checkout_qr_dot_style:
+              type: string
+              enum: [square, rounded]
+              default: square
+            checkout_qr_center_badge:
+              type: string
+              enum: [none, alipay, logo]
+              default: none
+            checkout_qr_frame_style:
+              type: string
+              enum: [minimal, accent, standee]
+              default: minimal
+            checkout_qr_fg_color:
+              type:
+                - string
+                - "null"
+              pattern: '^#[0-9a-fA-F]{6}$'
+              default: null
+            checkout_qr_size:
+              type: string
+              enum: [sm, md, lg]
+              default: md
+            checkout_bg_blur:
+              type: integer
+              minimum: 0
+              maximum: 24
+              default: 0
+            checkout_bg_overlay:
+              type: integer
+              minimum: 0
+              maximum: 80
+              default: 35
+            checkout_banner_height:
+              type: string
+              enum: [sm, md, lg]
+              default: md
+            checkout_banner_align:
+              type: string
+              enum: [left, center]
+              default: left
+            checkout_custom_css:
+              type:
+                - string
+                - "null"
+              maxLength: 4000
+              default: null
+            checkout_support_qr_label:
+              type:
+                - string
+                - "null"
+              maxLength: 30
               default: null
             checkout_locale:
               type: string
@@ -13510,7 +13046,7 @@ components:
               default: true
             checkout_show_theme_toggle:
               type: boolean
-              default: true
+              default: false
             checkout_show_payment_instructions:
               type: boolean
               default: true
@@ -13538,6 +13074,63 @@ components:
                 - string
                 - "null"
               maxLength: 200
+            checkout_notice_tone:
+              type: string
+              enum: [info, warning, danger, success]
+              default: info
+            checkout_trust_badges:
+              type: array
+              maxItems: 3
+              items:
+                type: string
+                maxLength: 20
+              default: []
+            checkout_pay_heading:
+              type:
+                - string
+                - "null"
+              maxLength: 32
+              default: null
+            checkout_query_button_label:
+              type:
+                - string
+                - "null"
+              maxLength: 24
+              default: null
+            checkout_footer_text:
+              type:
+                - string
+                - "null"
+              maxLength: 120
+              default: null
+            checkout_highlights:
+              type: array
+              maxItems: 5
+              items:
+                type: string
+                maxLength: 60
+              default: []
+            checkout_faq:
+              type: array
+              maxItems: 4
+              items:
+                $ref: "#/components/schemas/CheckoutFaqItem"
+              default: []
+            checkout_confirmed_guide:
+              anyOf:
+                - $ref: "#/components/schemas/CheckoutConfirmedGuide"
+                - type: "null"
+              default: null
+            checkout_summary_blocks:
+              type: array
+              items:
+                type: string
+                enum: [notice, order_meta, breakdown, highlights, trust_badges, faq]
+            checkout_payment_blocks:
+              type: array
+              items:
+                type: string
+                enum: [header, amount, qr, instructions, actions]
             checkout_confirmed_detail:
               type:
                 - string
@@ -13868,6 +13461,7 @@ components:
           type: integer
           minimum: 0
           maximum: 9007199254740991
+          description: Current EasyPay configuration revision for optimistic concurrency; ignored when `protocol` is `native`.
         notify_url:
           type: string
           format: uri
@@ -13906,6 +13500,12 @@ components:
             webhook_secret:
               type: boolean
           required: [api_secret, webhook_secret]
+        webhook_key_id:
+          type:
+            - string
+            - "null"
+          format: uuid
+          description: Active outbound webhook signing key ID (`X-PerPay-Webhook-Key-Id`), or null before a webhook secret is generated.
         created_at: &a1
           type: string
           format: date-time
@@ -13981,6 +13581,12 @@ components:
           properties:
             secret:
               type: string
+            key_id:
+              type:
+                - string
+                - "null"
+              format: uuid
+              description: Active webhook signing key ID returned when viewing `webhook_secret`.
           required:
             - secret
       required:
@@ -13997,6 +13603,12 @@ components:
               $ref: "#/components/schemas/Site"
             secret:
               type: string
+            key_id:
+              type:
+                - string
+                - "null"
+              format: uuid
+              description: New active webhook signing key ID returned when rotating `webhook_secret`.
           required:
             - site
             - secret
@@ -14050,22 +13662,268 @@ components:
               type: boolean
             notifications_enabled:
               type: boolean
+              description: Effective native webhook readiness (`notifications_enabled` enabled, `notification_origin` configured, and `webhook_secret` generated).
+    CheckoutFaqItem:
+      type: object
+      additionalProperties: false
+      required: [q, a]
+      properties:
+        q:
+          type: string
+          minLength: 1
+          maxLength: 50
+        a:
+          type: string
+          minLength: 1
+          maxLength: 160
+    CheckoutConfirmedGuide:
+      type: object
+      additionalProperties: false
+      required: [title, body, cta_label, cta_url]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 40
+        body:
+          type: [string, "null"]
+          maxLength: 160
+        cta_label:
+          type: [string, "null"]
+          maxLength: 24
+        cta_url:
+          type: [string, "null"]
+    CheckoutAssetVersions:
+      type: object
+      additionalProperties: false
+      required: [banner_version, background_version, support_qr_version]
+      properties:
+        banner_version:
+          type: [string, "null"]
+          pattern: '^[0-9a-f]{12}$'
+        background_version:
+          type: [string, "null"]
+          pattern: '^[0-9a-f]{12}$'
+        support_qr_version:
+          type: [string, "null"]
+          pattern: '^[0-9a-f]{12}$'
+    CheckoutAssetVersionsEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [own, effective]
+          properties:
+            own:
+              $ref: "#/components/schemas/CheckoutAssetVersions"
+            effective:
+              $ref: "#/components/schemas/CheckoutAssetVersions"
+    CheckoutAssetMetadata:
+      type: object
+      additionalProperties: false
+      required:
+        - asset_id
+        - owner_type
+        - owner_id
+        - asset_kind
+        - mime_type
+        - width
+        - height
+        - byte_size
+        - version
+        - updated_at
+      properties:
+        asset_id: { type: string }
+        owner_type: { type: string, enum: [site, theme, defaults] }
+        owner_id: { type: string }
+        asset_kind: { type: string, enum: [banner, background, support_qr] }
+        mime_type: { type: string, enum: [image/png, image/webp] }
+        width: { type: integer }
+        height: { type: integer }
+        byte_size: { type: integer }
+        version: { type: string, pattern: '^[0-9a-f]{12}$' }
+        updated_at: { type: integer }
+    CheckoutAssetMetadataEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          $ref: "#/components/schemas/CheckoutAssetMetadata"
+    CheckoutThemeConfig:
+      type: object
+      description: Visual settings only. Text, support contacts, navigation and payment instructions belong to the website.
+      additionalProperties: false
+      properties:
+        checkout_theme_mode: { type: string, enum: [system, light, dark] }
+        checkout_desktop_layout: { type: string, enum: [split, showcase, terminal, cashier, banner, card, compact, receipt] }
+        checkout_split_reverse: { type: boolean }
+        checkout_brand_accent: { type: string, enum: [default, alipay, emerald, indigo, violet, rose, amber] }
+        checkout_brand_color: { type: [string, "null"], pattern: '^#[0-9a-fA-F]{6}$' }
+        checkout_brand_secondary_color: { type: [string, "null"], pattern: '^#[0-9a-fA-F]{6}$' }
+        checkout_bg_color_light: { type: [string, "null"], pattern: '^#[0-9a-fA-F]{6}$' }
+        checkout_bg_color_dark: { type: [string, "null"], pattern: '^#[0-9a-fA-F]{6}$' }
+        checkout_surface_style: { type: string, enum: [clean, tinted, gradient, mesh, grid, dots] }
+        checkout_card_style: { type: string, enum: [elevated, bordered, glass, flat] }
+        checkout_card_width: { type: string, enum: [narrow, standard, wide] }
+        checkout_density: { type: string, enum: [compact, comfortable, spacious] }
+        checkout_corner_style: { type: string, enum: [sharp, rounded, soft] }
+        checkout_font_style: { type: string, enum: [sans, serif, mono] }
+        checkout_amount_emphasis: { type: string, enum: [standard, hero] }
+        checkout_button_style: { type: string, enum: [solid, gradient, soft, outline] }
+        checkout_button_pill: { type: boolean }
+        checkout_logo_shape: { type: string, enum: [rounded, circle, wide] }
+        checkout_qr_dot_style: { type: string, enum: [square, rounded] }
+        checkout_qr_center_badge: { type: string, enum: [none, alipay, logo] }
+        checkout_qr_frame_style: { type: string, enum: [minimal, accent, standee] }
+        checkout_qr_fg_color: { type: [string, "null"], pattern: '^#[0-9a-fA-F]{6}$' }
+        checkout_qr_size: { type: string, enum: [sm, md, lg] }
+        checkout_bg_blur: { type: integer, minimum: 0, maximum: 24 }
+        checkout_bg_overlay: { type: integer, minimum: 0, maximum: 80 }
+        checkout_banner_height: { type: string, enum: [sm, md, lg] }
+        checkout_banner_align: { type: string, enum: [left, center] }
+        checkout_custom_css: { type: [string, "null"], maxLength: 4000 }
+        checkout_summary_blocks:
+          type: array
+          items: { type: string, enum: [notice, order_meta, breakdown, highlights, trust_badges, faq] }
+        checkout_payment_blocks:
+          type: array
+          items: { type: string, enum: [header, amount, qr, instructions, actions] }
+    CheckoutThemeSyncPreviewEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [revision, preview_token, sites]
+          properties:
+            revision: { type: integer, minimum: 0 }
+            preview_token: { type: string, pattern: '^[0-9a-f]{64}$' }
+            sites:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [client_id, name, revision, changed_fields]
+                properties:
+                  client_id: { type: string }
+                  name: { type: string }
+                  revision: { type: integer, minimum: 0 }
+                  changed_fields:
+                    type: array
+                    items: { type: string }
+    CheckoutThemeSnapshot:
+      type: object
+      additionalProperties: false
+      required:
+        - theme_id
+        - name
+        - description
+        - revision
+        - theme_config
+        - assets
+        - bound_site_count
+        - created_at
+        - updated_at
+      properties:
+        theme_id: { type: string }
+        name: { type: string }
+        description: { type: [string, "null"] }
+        revision: { type: integer, minimum: 0 }
+        theme_config:
+          $ref: "#/components/schemas/CheckoutThemeConfig"
+        assets:
+          $ref: "#/components/schemas/CheckoutAssetVersions"
+        bound_site_count: { type: integer, minimum: 0 }
+        created_at: { type: integer }
+        updated_at: { type: integer }
+    CheckoutThemeEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          $ref: "#/components/schemas/CheckoutThemeSnapshot"
+    CheckoutThemeListEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/CheckoutThemeSnapshot"
+    CheckoutThemeMutationEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [theme, synced_site_count]
+          properties:
+            theme:
+              $ref: "#/components/schemas/CheckoutThemeSnapshot"
+            synced_site_count:
+              type: integer
+              minimum: 0
+    CheckoutThemeDeleteEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [unbound_site_count]
+          properties:
+            unbound_site_count:
+              type: integer
+              minimum: 0
+    CreateCheckoutThemeRequest:
+      type: object
+      additionalProperties: false
+      required: [name, theme_config]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 40 }
+        description: { type: [string, "null"], maxLength: 120 }
+        theme_config:
+          $ref: "#/components/schemas/CheckoutThemeConfig"
+        clone_assets_from:
+          type: object
+          description: Copy only the banner and background, preferring the owner's images over the selected theme.
+          additionalProperties: false
+          required: [owner_type, owner_id]
+          properties:
+            owner_type: { type: string, enum: [site, theme, defaults] }
+            owner_id: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' }
+            inherit_theme_id:
+              type: [string, "null"]
+              description: Theme selected in the draft. Use null to disable inheritance.
+              pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$'
+    UpdateCheckoutThemeRequest:
+      type: object
+      additionalProperties: false
+      required: [revision, name, theme_config]
+      properties:
+        revision: { type: integer, minimum: 0 }
+        name: { type: string, minLength: 1, maxLength: 40 }
+        description: { type: [string, "null"], maxLength: 120 }
+        theme_config:
+          $ref: "#/components/schemas/CheckoutThemeConfig"
   responses:
-    HistoryArchiveNotFound:
-      description: archive_not_found 或 archive_order_not_found；归档或归档订单不存在。
+    CheckoutAssetConflict:
+      description: The asset changed after it was loaded. Reload before choosing a new change.
       content:
         application/json:
-          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-    HistoryArchiveConflict:
-      description: archive_changed 表示文件或校验值不符；archive_delete_pending 表示删除已确认，文件仍待清理。
-      content:
-        application/json:
-          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-    HistoryArchiveDeleted:
-      description: archive_deleted；该归档已确认删除，无法查看或下载。
-      content:
-        application/json:
-          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
     AdminOperationConflict:
       description: Operation UUID reuse, stale mark version, ineligible order, or an ended reminder.
       content:
@@ -14125,7 +13983,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     Conflict:
-      description: Idempotency, merchant order number, or nonce conflict; order_archived means the previous order is archived and a new order requires a new merchant order number and idempotency key.
+      description: Idempotency, merchant order number, archived order, site revision, or nonce conflict (`idempotency_conflict`, `merchant_order_no_conflict`, `order_archived`, `site_revision_conflict`, or `api_nonce_replayed`).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -14157,13 +14015,6 @@ components:
         two-phase pending-key workflow (`settings_revision_conflict`, `provider_switch_blocked`,
         `provider_application_key_rotation_not_supported`, `provider_application_key_change_pending`,
         or `provider_application_key_change_conflict`).
-      content:
-        application/json:
-          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
-    SecretNotFound:
-      description: >-
-        The secret name is unknown or the selected secret has not been configured
-        (`secret_not_found`).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -14233,7 +14084,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     RateLimited:
-      description: Public checkout request budget is exhausted
+      description: Request rate limit budget is exhausted (`public_checkout_rate_limited` or `api_rate_limited`).
       headers:
         Retry-After:
           schema: { type: integer, minimum: 1 }
@@ -14305,7 +14156,7 @@ components:
     WebhookConflict:
       description: >-
         Notification delivery is disabled, the historical target is no longer active, the
-        delivery state changed, the EasyPay payment confirmation was revoked, or a redelivery identifier was reused with different input
+        delivery state changed, the payment confirmation (`PAYMENT_CONFIRMED`, Native or EasyPay) was revoked, or a redelivery identifier was reused with different input
         (`webhook_disabled`, `webhook_target_inactive`, `webhook_delivery_state_conflict`,
         `webhook_payment_confirmation_revoked`, or `webhook_operation_conflict`).
       content:
@@ -14322,7 +14173,9 @@ components:
     Unavailable:
       description: >-
         No amount slot is available, core storage or the order clock is unsafe
-        (`system_not_ready` or `order_clock_unavailable`), provider collection or automatic
+        (`system_not_ready` or `order_clock_unavailable`), the website is paused or at its pending
+        order limit (`site_paused` or `site_order_limit_exceeded`), bound Alipay accounts are
+        unavailable (`alipay_accounts_unavailable`), provider collection or automatic
         reconciliation has no sufficiently recent successful run (`reconciliation_not_ready`),
         or the payment runtime has not been configured (`system_not_configured`).
         QR rendering may also fail closed with `checkout_code_generation_failed`.

@@ -1,13 +1,20 @@
-import { DatabaseSync } from "node:sqlite";
 import { randomBytes } from "node:crypto";
-import { migrations } from "../src/database/migrations.ts";
-import { MULTI_SITE_SCHEMA_SQL } from "../src/sites/migrations/schema.ts";
-import { migrateSiteData } from "../src/sites/migrations/data.ts";
+import { DatabaseSync } from "node:sqlite";
+import { BASELINE_V54_SQL } from "../src/database/baseline-v54.ts";
 import { SiteStore } from "../src/sites/store.ts";
 
 export function createSiteFixture() {
   const connection = new DatabaseSync(":memory:", { enableForeignKeyConstraints: true, readBigInts: true });
-  for (const migration of migrations.filter(migration => migration.version <= 33)) connection.exec(migration.sql);
+  connection.exec(BASELINE_V54_SQL);
+  connection.exec(`
+    INSERT INTO alipay_accounts (
+      account_id, revision, name, enabled, code_payload, environment, app_id,
+      provider_account_key, created_at, updated_at, deleted_at
+    ) VALUES (
+      'default', 0, '默认收款账号', 1, 'https://qr.alipay.com/default-site-fixture',
+      'PRODUCTION', NULL, NULL, 0, 0, NULL
+    );
+  `);
   const instanceId = (connection.prepare("SELECT value FROM system_metadata WHERE key = 'instance_id'").get() as { value: string }).value;
   const masterKey = randomBytes(32);
   const owner = {
@@ -19,8 +26,13 @@ export function createSiteFixture() {
       catch (error) { if (connection.isTransaction) connection.exec("ROLLBACK"); throw error; }
     },
   };
-  function migrate(key: Uint8Array | undefined = masterKey) {
-    return owner.write(database => { database.exec(MULTI_SITE_SCHEMA_SQL); migrateSiteData(database, key); });
-  }
-  return { connection, masterKey, instanceId, owner, migrate, store: () => new SiteStore(owner, masterKey), close: () => connection.close() };
+  return {
+    connection,
+    masterKey,
+    instanceId,
+    owner,
+    migrate: (_key?: Uint8Array) => undefined,
+    store: () => new SiteStore(owner, masterKey),
+    close: () => connection.close(),
+  };
 }

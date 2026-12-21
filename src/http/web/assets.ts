@@ -1,12 +1,7 @@
 import { checkoutFrontend } from "./checkout-frontend.ts";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-
-export interface WebAsset {
-  readonly body: string | Uint8Array<ArrayBuffer>;
-  readonly contentType: string;
-  readonly etag: string;
-}
+import { prepareWebAsset, type WebAsset } from "./asset-response.ts";
 
 interface AssetSource {
   readonly bytes: Buffer;
@@ -25,7 +20,7 @@ function staticAsset(fileName: string, contentType: string): AssetSource {
 }
 
 const sources = Object.freeze({
-  alipayIcon: staticAsset("alipay.png", "image/png"),
+  defaultFavicon: staticAsset("favicon.svg", "image/svg+xml"),
 });
 
 function contentAddress(source: AssetSource): string {
@@ -34,7 +29,7 @@ function contentAddress(source: AssetSource): string {
 }
 
 export const WEB_ASSET_URLS = Object.freeze({
-  alipayIcon: contentAddress(sources.alipayIcon),
+  defaultFavicon: contentAddress(sources.defaultFavicon),
   checkoutStylesheet: checkoutFrontend?.styles[0] ?? "",
   checkoutScript: checkoutFrontend?.script ?? "",
 });
@@ -58,8 +53,9 @@ const assets = new Map<string, WebAsset>(
   }),
 );
 
-for (const [path, asset] of checkoutFrontend?.assets ?? [])
-  assets.set(path, asset);
+for (const [path, asset] of checkoutFrontend?.assets ?? []) {
+  assets.set(path, prepareWebAsset(path, asset));
+}
 
 export const WEB_ASSET_PATHS = Object.freeze([...assets.keys()]);
 

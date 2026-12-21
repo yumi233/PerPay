@@ -2,6 +2,8 @@ import { SiteError, type SiteStore } from "../sites/store.ts";
 import { decodeVerifiedCheckoutLogoPng } from "../sites/checkout-logo.ts";
 import { siteDisplayToPublic } from "../shared/checkout-display.ts";
 import { checkoutLogoVersion } from "../shared/checkout-logo.ts";
+import { type CheckoutAssetKind } from "../shared/checkout-asset.ts";
+import { CheckoutThemeStore, type CheckoutAssetRecord } from "../checkout-themes/index.ts";
 import type { EpayOrderCreation } from "../epay/order.ts";
 import type { AlipayAccountSnapshot } from "../alipay-accounts/model.ts";
 import { collectionCandidates } from "./account-allocation.ts";
@@ -58,9 +60,9 @@ export {
 
 export type OrderErrorCode =
   | "order_not_found"
-  | "order_archived"
   | "idempotency_conflict"
   | "merchant_order_no_conflict"
+  | "order_archived"
   | "amount_slots_exhausted"
   | "checkout_not_found"
   | "order_clock_unavailable"
@@ -107,7 +109,8 @@ interface ReturnUrlDecision {
 
 export interface OrderAccountOptions {
   readonly accounts: () => readonly AlipayAccountSnapshot[];
-  readonly available?: (accountId: string) => boolean;
+  readonly accountNames?: () => ReadonlyMap<string, string>;
+  readonly available?: (accountId: string, account?: AlipayAccountSnapshot) => boolean;
   readonly random?: () => number;
 }
 
@@ -119,6 +122,7 @@ export class OrderService {
   readonly #sites: SiteStore | undefined;
   readonly #clientId: string | undefined;
   readonly #accounts: OrderAccountOptions | undefined;
+  readonly #themes: CheckoutThemeStore;
 
   constructor(
     database: AppDatabase,
@@ -127,6 +131,7 @@ export class OrderService {
     sites?: SiteStore,
     clientId?: string,
     accounts?: OrderAccountOptions,
+    themes?: CheckoutThemeStore,
   ) {
     this.#store = new OrderStore(database, physicalClock);
     this.#settings = settings;
@@ -135,12 +140,13 @@ export class OrderService {
     this.#sites = sites;
     this.#clientId = clientId;
     this.#accounts = accounts;
+    this.#themes = themes ?? new CheckoutThemeStore(database);
   }
 
   forSite(clientId: string): OrderService {
     siteClientIdSchema.parse(clientId);
     if (!this.#sites) throw new Error("website order service is not configured");
-    return new OrderService(this.#database, this.#settings, this.#physicalClock, this.#sites, clientId, this.#accounts);
+    return new OrderService(this.#database, this.#settings, this.#physicalClock, this.#sites, clientId, this.#accounts, this.#themes);
   }
 
   #owner(): string {
@@ -244,7 +250,10 @@ export class OrderService {
       case "existing":
         return { created: false, order: this.#projectOrder(result.aggregate) };
       case "archived_order":
-        throw new OrderError("order_archived", "订单已归档，请在历史归档中查看；新订单请使用新的商户订单号和幂等键。");
+        throw new OrderError(
+          "order_archived",
+          "订单已归档，请使用新的商户订单号和幂等键创建订单。",
+        );
       case "idempotency_conflict":
         throw new OrderError(
           "idempotency_conflict",
@@ -293,8 +302,9 @@ export class OrderService {
     const page = this.#runStoreOperation(() =>
       this.#store.adminOrderPage(filters, cursor, limit, query),
     );
+    const names = this.#accountNameMap();
     return {
-      orders: page.orders.map((order) => this.#projectAdminOrder(order)),
+      orders: page.orders.map((order) => this.#projectAdminOrder(order, names)),
       nextCursor: page.nextCursor,
     };
   }
@@ -340,14 +350,12 @@ export class OrderService {
     };
   }
 
-  publicCheckoutOrderId(token: string): string {
-    if (!isCanonicalCheckoutToken(token)) throw checkoutNotFound();
-    const aggregate = this.#runStoreOperation(() => this.#store.publicCheckoutByTokenDigest(digestCheckoutToken(token)));
-    if (!aggregate) throw checkoutNotFound();
-    return aggregate.order.orderId;
+  publicCheckout(token: string): PublicCheckoutProjection {
+    return this.publicCheckoutContext(token).checkout;
   }
 
-  publicCheckout(token: string): PublicCheckoutProjection {
+  /** One verified snapshot per read. Only checkout may be sent to the payer. */
+  publicCheckoutContext(token: string) {
     if (!isCanonicalCheckoutToken(token)) throw checkoutNotFound();
     const aggregate = this.#runStoreOperation(() =>
       this.#store.publicCheckoutByTokenDigest(digestCheckoutToken(token)),
@@ -355,8 +363,14 @@ export class OrderService {
     if (!aggregate) throw checkoutNotFound();
     const site = this.#sites?.get(aggregate.order.apiClientId);
     if (this.#sites && !site) throw new Error("checkout website configuration is missing");
-    return {
-      ...(site ? { display: siteDisplayToPublic(site.configuration.policy.display) } : {}),
+    const assetVersions = site
+      ? this.#themes.resolveSiteAssetVersions(
+          site.clientId,
+          site.configuration.policy.display.checkout_theme_id,
+        )
+      : undefined;
+    const checkout: PublicCheckoutProjection = {
+      ...(site ? { display: siteDisplayToPublic(site.configuration.policy.display, assetVersions) } : {}),
       merchantOrderNo: aggregate.order.merchantOrderNo,
       requestedAmountCents: aggregate.order.requestedAmountCents,
       currency: aggregate.order.currency,
@@ -375,6 +389,13 @@ export class OrderService {
       payment: paymentProjection(aggregate),
       refund: { status: aggregate.order.refundStatus },
     };
+    return {
+      checkout,
+      orderId: aggregate.order.orderId,
+      alipayAccountId: aggregate.order.alipayAccountId,
+      siteId: aggregate.order.apiClientId,
+      siteName: site?.configuration.name ?? null,
+    };
   }
 
   publicCheckoutLogo(token: string): { readonly version: string; readonly bytes: Uint8Array } | null {
@@ -392,6 +413,21 @@ export class OrderService {
       version: checkoutLogoVersion(logoBase64),
       bytes,
     };
+  }
+
+  publicCheckoutAsset(token: string, kind: CheckoutAssetKind): CheckoutAssetRecord | null {
+    if (!isCanonicalCheckoutToken(token)) throw checkoutNotFound();
+    const aggregate = this.#runStoreOperation(() =>
+      this.#store.publicCheckoutByTokenDigest(digestCheckoutToken(token)),
+    );
+    if (!aggregate) throw checkoutNotFound();
+    const site = this.#sites?.get(aggregate.order.apiClientId);
+    if (!site) return null;
+    return this.#themes.resolveSiteAsset(
+      site.clientId,
+      site.configuration.policy.display.checkout_theme_id,
+      kind,
+    );
   }
 
   #projectOrder(aggregate: StoredOrderAggregate): OrderProjection {
@@ -418,12 +454,25 @@ export class OrderService {
     };
   }
 
-  #projectAdminOrder(aggregate: StoredAdminOrder): AdminOrderSummaryProjection {
+  #accountNameMap(): ReadonlyMap<string, string> | null {
+    if (!this.#accounts) return null;
+    if (this.#accounts.accountNames) return this.#accounts.accountNames();
+    return new Map(this.#accounts.accounts().map((account) => [account.id, account.name]));
+  }
+
+  #projectAdminOrder(
+    aggregate: StoredAdminOrder,
+    accountNames?: ReadonlyMap<string, string> | null,
+  ): AdminOrderSummaryProjection {
+    const names = accountNames !== undefined ? accountNames : this.#accountNameMap();
     return {
       orderId: aggregate.order.orderId,
       apiClientId: aggregate.order.apiClientId,
       alipayAccountId: aggregate.order.alipayAccountId,
-      alipayAccountName: this.#accounts?.accounts().find(account => account.id === aggregate.order.alipayAccountId)?.name ?? null,
+      alipayAccountName:
+        aggregate.order.alipayAccountId && names
+          ? (names.get(aggregate.order.alipayAccountId) ?? null)
+          : null,
       providerAccountKey: aggregate.order.providerAccountKey,
       merchantOrderNo: aggregate.order.merchantOrderNo,
       requestedAmountCents: aggregate.order.requestedAmountCents,

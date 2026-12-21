@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 /**
- * Run inside isolated RC1/candidate images with --network none and /app/dist.
+ * Run inside isolated v1.1.x/candidate images with --network none and /app/dist.
  * Required: PERPAY_UPGRADE_ISOLATED=1, PERPAY_UPGRADE_RUN_ID, synthetic original
  * PERPAY_MASTER_KEY, and ordinary /data, /backups, /run/perpay-secrets volumes.
  * /validation-state/isolation.json must match kind, run_id, data_dir and backup_dir.
  *
- * seed [--storage-history]              Actual RC1/schema 38 services and optional large history.
+ * seed [--storage-history]              Actual schema 52 services and optional large history.
  * verify --schema=<image maximum> --checkpoint=base|upgraded [--label=lowercase-label]
- * advance                               Candidate/schema 40 or later; separate checkpoint.
+ * advance                               Candidate services; separate checkpoint.
  * http-verify --checkpoint=base|upgraded  Running main, loopback :6190 only.
  * summary                               Secret-free base snapshot.
  *
@@ -109,7 +109,7 @@ function captureObservationHistory(db, maximum = Number.MAX_SAFE_INTEGER) {
 /** Recovery scenarios may import these helpers; importing this file performs no I/O. */
 export async function loadImageModules(distDirectory = "/app/dist", extension = ".js") {
   requireCondition([".js", ".ts"].includes(extension), "invalid_module_extension");
-  const names = ["config", "database/database", "database/audit-chain", "identity/service", "identity/crypto",
+  const names = ["config", "database/database", "audit/context", "identity/service", "identity/crypto",
     "settings/store", "settings/service", "settings/model", "alipay-accounts/service", "orders/service", "orders/model",
     "ledger/store", "reconciliation/store", "notifications/store", "notifications/site-processor", "security/api-signature", "version"];
   return Object.assign({}, ...await Promise.all(names.map(name => import(pathToFileURL(join(distDirectory, name + extension)).href))));
@@ -215,8 +215,9 @@ export function captureSnapshot(database, fixture, imageVersion) {
       rows.sort((left, right) => JSON.stringify(canonical(left.key)).localeCompare(JSON.stringify(canonical(right.key))));
       tables[table] = { columns: names, primary, rows: canonical(rows) };
     }
-    const audit = db.prepare("SELECT * FROM audit_events ORDER BY sequence").all().map(row => ({
-      sequence: Number(row.sequence), eventId: String(row.event_id), eventHash: String(row.event_hash), previousHash: row.previous_hash, digest: digest(row) }));
+    const audit = db.prepare(`SELECT sequence, event_id, occurred_at, actor_type, actor_id, action, outcome,
+      subject_type, subject_id, request_id, remote_address_hash, details_json FROM audit_events ORDER BY sequence`).all().map(row => ({
+      sequence: Number(row.sequence), eventId: String(row.event_id), digest: digest(row) }));
     return { format: 1, imageVersion, schemaVersion,
       instanceId: database.instanceId(), accountId: fixture.accountId, siteId: fixture.siteId,
       orders: Object.fromEntries(Object.entries(fixture.orders).map(([kind, order]) => [kind, { orderId: order.orderId, checkoutTokenFingerprint: digest(order.checkoutToken) }])),
@@ -252,6 +253,41 @@ function isInitializedEpayDefault(db, row, baseline, originalDigest) {
     details?.revision === 1 && details.v1_enabled === true && details.v2_enabled === true && details.defaults_initialized === true;
 }
 
+const V53_DROPPED_COLUMNS = {
+  provider_raw_pages: new Set(["headers_json", "raw_body", "raw_body_reference"]),
+  provider_raw_events: new Set(["raw_payload", "raw_payload_reference"]),
+};
+
+/** Accept only the v53 migration removing the retired checkout_show_qr_tools display key. */
+function isV53CleanedSiteRow(row, originalDigest) {
+  if (!row || typeof row.configuration !== "string") return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(row.configuration);
+  } catch {
+    return false;
+  }
+  const display = parsed?.policy?.display;
+  if (!display || typeof display !== "object" || Array.isArray(display) || "checkout_show_qr_tools" in display) {
+    return false;
+  }
+  const entries = Object.entries(display);
+  for (const value of [true, false]) {
+    for (let index = 0; index <= entries.length; index++) {
+      const restoredDisplay = Object.fromEntries([
+        ...entries.slice(0, index),
+        ["checkout_show_qr_tools", value],
+        ...entries.slice(index),
+      ]);
+      const restored = { ...parsed, policy: { ...parsed.policy, display: restoredDisplay } };
+      if (digest({ ...row, configuration: JSON.stringify(restored) }) === originalDigest) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export async function verifyBusinessData({ modules: m, database, config, fixture, baseline, expectedSchema }) {
   requireCondition(baseline.audit.length > 0 && baseline.tables.payment_orders.rows.length >= 2 &&
     baseline.tables.ledger_entries.rows.length > 0 && baseline.tables.financial_operations.rows.length > 0 &&
@@ -260,6 +296,7 @@ export async function verifyBusinessData({ modules: m, database, config, fixture
   const settingsStore = new m.RuntimeSettingsStore(database, config.masterKey); settingsStore.initialize();
   requireCondition(database.integrityCheck().ok, "database_integrity_failed");
   let initializedEpaySites = 0;
+  const crossedV53 = baseline.schemaVersion < 53 && expectedSchema >= 53;
   const preservedRows = database.read(db => {
     if (baseline.observationHistory !== undefined) {
       requireCondition(digest(captureObservationHistory(db, baseline.observationHistory.count)) === digest(baseline.observationHistory), "historical_observations_changed");
@@ -268,25 +305,43 @@ export async function verifyBusinessData({ modules: m, database, config, fixture
     let checked = 0;
     for (const [table, saved] of Object.entries(baseline.tables)) {
       requireCondition(TABLES.includes(table) || EPAY_TABLES.includes(table), "unknown_snapshot_table");
-      const actual = new Map(db.prepare(`SELECT ${saved.columns.map(quote).join(",")} FROM ${quote(table)}`).all()
+      const currentColumns = new Set(db.prepare(`PRAGMA table_info(${quote(table)})`).all().map(column => String(column.name)));
+      const allowedDropped = crossedV53 ? V53_DROPPED_COLUMNS[table] : undefined;
+      const selectableColumns = saved.columns.filter(column => currentColumns.has(column));
+      for (const column of saved.columns) {
+        if (!currentColumns.has(column)) {
+          requireCondition(Boolean(allowedDropped?.has(column)), "preserved_column_missing:" + table);
+        }
+      }
+      const hadDroppedColumns = selectableColumns.length < saved.columns.length;
+      const actual = new Map(db.prepare(`SELECT ${selectableColumns.map(quote).join(",")} FROM ${quote(table)}`).all()
         .map(row => [JSON.stringify(canonical(saved.primary.map(name => row[name]))), row]));
       for (const row of saved.rows) {
         const current = actual.get(JSON.stringify(row.key));
-        if (current && digest(current) === row.digest) checked++;
-        else {
+        if (hadDroppedColumns) {
+          requireCondition(current !== undefined, "preserved_row_missing:" + table);
+          checked++;
+        } else if (current && digest(current) === row.digest) {
+          checked++;
+        } else if (crossedV53 && table === "sites" && isV53CleanedSiteRow(current, row.digest)) {
+          checked++;
+        } else {
           requireCondition(table === "epay_sites" && isInitializedEpayDefault(db, current, baseline, row.digest), "preserved_row_changed:" + table);
           initializedEpaySites++;
         }
       }
     }
-    const audit = db.prepare("SELECT * FROM audit_events WHERE sequence <= ? ORDER BY sequence").all(baseline.audit.at(-1)?.sequence ?? 0);
+    const audit = db.prepare(`SELECT sequence, event_id, occurred_at, actor_type, actor_id, action, outcome,
+      subject_type, subject_id, request_id, remote_address_hash, details_json FROM audit_events WHERE sequence <= ? ORDER BY sequence`).all(baseline.audit.at(-1)?.sequence ?? 0);
     requireCondition(audit.length === baseline.audit.length, "historical_audit_count_changed");
     for (let index = 0; index < audit.length; index++) {
       const saved = baseline.audit[index], row = audit[index];
-      requireCondition(row.event_id === saved.eventId && row.event_hash === saved.eventHash && row.previous_hash === saved.previousHash && digest(row) === saved.digest,
+      requireCondition(row.event_id === saved.eventId && digest(row) === saved.digest,
         "historical_audit_bytes_changed");
     }
-    requireCondition(m.inspectAuditChain(db).violations === 0, "audit_chain_integrity_failed");
+    if (typeof m.inspectAuditContexts === "function") {
+      requireCondition(m.inspectAuditContexts(db) === 0, "audit_context_integrity_failed");
+    }
     if (expectedSchema >= 41) {
       requireCondition(!db.prepare("SELECT 1 FROM sites LEFT JOIN epay_sites ON epay_sites.site_id = sites.client_id WHERE epay_sites.pid IS NULL LIMIT 1").get(), "epay_site_identity_missing");
       if (baseline.schemaVersion < 41) {
@@ -320,7 +375,7 @@ export async function verifyBusinessData({ modules: m, database, config, fixture
   const delivery = new m.WebhookStore(database).delivery(fixture.deliveryId);
   requireCondition(delivery?.delivery.status === "PENDING" && delivery.attempts.length === 0 && delivery.event.eventId === fixture.eventId, "pending_notification_changed");
   return { ok: true, imageVersion: m.APP_VERSION, schemaVersion: expectedSchema, instanceId: baseline.instanceId,
-    preservedRows, initializedEpaySites, historicalAuditEvents: baseline.audit.length, historicalAuditHead: baseline.audit.at(-1)?.eventHash ?? null,
+    preservedRows, initializedEpaySites, historicalAuditEvents: baseline.audit.length, historicalAuditHead: baseline.audit.at(-1)?.eventId ?? null,
     originalAdminPasswordVerified: true, originalCredentialsVerified: true, originalCheckoutTokensVerified: true,
     paidOrderId: fixture.orders.paid.orderId, openOrderId: fixture.orders.open.orderId, pendingDeliveryId: fixture.deliveryId,
     networkUsed: false, verifiedAt: new Date().toISOString() };
@@ -430,7 +485,7 @@ export async function runUpgradeFixture(arguments_ = process.argv.slice(2), envi
   const config = m.loadConfig(environment);
   requireCondition(config.databasePath === "/data/perpay.sqlite3", "unexpected_database_path");
   if (mode === "seed") {
-    requireCondition((flags.length === 0 || flags.length === 1 && flags[0] === "--storage-history") && m.APP_VERSION === "1.0.0-rc.1" && m.DATABASE_COMPATIBILITY.maximum === 38, "seed_requires_actual_rc1_image");
+    requireCondition((flags.length === 0 || flags.length === 1 && flags[0] === "--storage-history") && ["1.1.0", "1.1.1"].includes(m.APP_VERSION) && m.DATABASE_COMPATIBILITY.maximum === 52, "seed_requires_actual_v1_1_image");
     requireCondition(!existsSync(config.databasePath) && !existsSync(privatePath) && !existsSync(snapshotPath), "refusing_existing_fixture_data");
   } else {
     requireCondition(existsSync(config.databasePath), "verification_requires_existing_database");
@@ -446,12 +501,12 @@ export async function runUpgradeFixture(arguments_ = process.argv.slice(2), envi
       const seeded = await seedBusinessData({ modules: m, database, config });
       if (flags.includes("--storage-history")) growObservationHistory({ modules: m, database, providerAccountKey: seeded.providerAccountKey });
       const snapshot = captureSnapshot(database, seeded.fixture, m.APP_VERSION);
-      requireCondition(snapshot.schemaVersion === 38, "seed_schema_is_not_38");
+      requireCondition(snapshot.schemaVersion === 52, "seed_schema_is_not_52");
       writeFileSync(privatePath, JSON.stringify({ runId: isolation.runId, ...seeded.fixture }) + "\n", { mode: 0o600, flag: "wx" });
       writeFileSync(snapshotPath, JSON.stringify({ runId: isolation.runId, ...snapshot }) + "\n", { mode: 0o600, flag: "wx" });
       return { ok: true, mode, runId: isolation.runId, imageVersion: m.APP_VERSION, schemaVersion: snapshot.schemaVersion,
         instanceId: snapshot.instanceId, accountId: snapshot.accountId, siteId: snapshot.siteId,
-        orders: snapshot.orders, historicalAuditEvents: snapshot.audit.length, historicalAuditHead: snapshot.audit.at(-1)?.eventHash ?? null,
+        orders: snapshot.orders, historicalAuditEvents: snapshot.audit.length, historicalAuditHead: snapshot.audit.at(-1)?.eventId ?? null,
         notificationStatus: "PENDING", observationHistory: snapshot.observationHistory,
         databaseBytes: statSync(config.databasePath).size, maxRssKiB: process.resourceUsage().maxRSS, networkUsed: false };
     }
@@ -465,7 +520,7 @@ export async function runUpgradeFixture(arguments_ = process.argv.slice(2), envi
       writeFileSync(upgradedSnapshotPath, JSON.stringify({ runId: isolation.runId, ...snapshot }) + "\n", { mode: 0o600, flag: "wx" });
       return { ok: true, mode, runId: isolation.runId, imageVersion: m.APP_VERSION, schemaVersion: snapshot.schemaVersion,
         newOrderId: advanced.orders.upgraded.orderId, newLedgerEntryId: advanced.upgradedLedgerEntryId,
-        newPaymentMatchId: advanced.upgradedPaymentMatchId, historicalAuditEvents: snapshot.audit.length, historicalAuditHead: snapshot.audit.at(-1)?.eventHash ?? null,
+        newPaymentMatchId: advanced.upgradedPaymentMatchId, historicalAuditEvents: snapshot.audit.length, historicalAuditHead: snapshot.audit.at(-1)?.eventId ?? null,
         checkpoint: "upgraded", networkUsed: false };
     }
     const result = await verifyBusinessData({ modules: m, database, config, fixture, baseline, expectedSchema });

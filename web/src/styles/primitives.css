@@ -1,14 +1,24 @@
 @layer base {
   * {
-    @apply border-border outline-ring;
-  }
-  html {
-    scroll-padding-top: calc(var(--admin-header-height, 3rem) + 0.75rem);
+    @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground font-sans;
+    @apply bg-background text-foreground font-sans antialiased;
     margin: 0;
     min-width: 320px;
+  }
+  html:has(#root) {
+    scrollbar-gutter: stable;
+  }
+  html,
+  [data-slot="table-container"],
+  [data-slot="scroll-area-viewport"] {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--foreground) 18%, transparent) transparent;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--primary) 20%, transparent);
+    color: var(--foreground);
   }
   #root,
   #checkout-root {
@@ -28,26 +38,13 @@
   [hidden] {
     display: none !important;
   }
-  h1,
-  h2,
-  h3,
-  h4 {
-    overflow-wrap: anywhere;
-  }
-  h1,
-  h2,
-  h3,
-  th {
-    text-wrap: balance;
-  }
-  p {
-    text-wrap: pretty;
-  }
   pre {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
-  /* Base UI CSPProvider disables its generated style elements. */
+  fieldset {
+    min-width: 0;
+  }
   .base-ui-disable-scrollbar {
     scrollbar-width: none;
   }
@@ -55,233 +52,53 @@
     display: none;
   }
 }
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
   }
   html {
     scroll-behavior: auto;
   }
   [data-slot="spinner"],
-  .animate-pulse {
-    animation: none;
+  .animate-pulse,
+  .animate-spin {
+    animation: none !important;
   }
 }
-:is([data-slot="input"], [data-slot="textarea"]),
-[data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) { --ring: var(--input-ring); }
-a:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 
-/* Copy confirmation decorates only the icon; the text and button stay stable. */
-@media (prefers-reduced-motion: no-preference) {
-  [data-copy-feedback] { animation: copy-confirm var(--motion-fast, 140ms) var(--motion-ease-enter, cubic-bezier(0.22, 1, 0.36, 1)); }
-}
-@keyframes copy-confirm { from { transform: scale(0.82); } to { transform: scale(1); } }
-
-/* Constrain overlays to the actual visible browser area, including the IME. */
-[data-overlay-viewport="dialog"] {
+/* Preserve buyer checkout QR dialog viewport sizing. */
+.checkout-qr-dialog[data-overlay-viewport="dialog"] {
   top: calc(var(--overlay-viewport-top, 0px) + var(--overlay-viewport-height, 100dvh) / 2);
   left: calc(var(--overlay-viewport-left, 0px) + var(--overlay-viewport-width, 100dvw) / 2);
-  width: calc(var(--overlay-viewport-width, 100dvw) - 2rem);
   min-width: 0;
-  max-height: calc(var(--overlay-viewport-height, 100dvh) - 2rem);
-  overflow-x: hidden;
-  overflow-y: auto;
+  overflow: hidden;
   overscroll-behavior: contain;
 }
-/* Dialogs enter with a safe fade by default; spatial rise/scale/slide opt in
-   only when reduced motion is not requested. Transitions, unlike keyframes,
-   reverse cleanly when a dialog is closed while still opening. */
-:is([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"]) { transition: opacity var(--motion-base) linear; }
-:is([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"]):is([data-starting-style], [data-ending-style]) { opacity: 0; }
-:is([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"])[data-ending-style] { transition-duration: var(--motion-fast); }
-[data-overlay-viewport="dialog"] {
-  transition: opacity var(--motion-base) linear;
-}
-[data-overlay-viewport="dialog"][data-starting-style] {
-  opacity: 0;
-}
-[data-overlay-viewport="dialog"][data-ending-style] {
-  opacity: 0;
-  transition-duration: var(--motion-fast);
-  transition-timing-function: var(--motion-ease-exit);
-}
-@media (prefers-reduced-motion: reduce) {
-  :is([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"])[data-starting-style],
-  [data-overlay-viewport="dialog"][data-starting-style] {
-    opacity: 1;
-  }
-}
-@media (prefers-reduced-motion: no-preference) {
-  [data-overlay-viewport="dialog"] {
-    transition:
-      opacity var(--motion-slow) var(--motion-ease-enter),
-      translate var(--motion-slow) var(--motion-ease-enter),
-      scale var(--motion-slow) var(--motion-ease-enter);
-  }
-  [data-overlay-viewport="dialog"][data-starting-style] {
-    --tw-translate-y: calc(-50% + var(--motion-shift-md));
-    scale: var(--motion-scale-in);
-  }
-  @media (max-width: 47.999rem) {
-    /* Full-screen panels on phones slide up instead of scaling. */
-    [data-overlay-viewport="dialog"]:is([data-overlay-content], [data-admin-dialog="form"], [data-admin-dialog="technical"])[data-starting-style] {
-      translate: 0 var(--motion-shift-lg);
-      scale: none;
-    }
-  }
-}
-[data-overlay-viewport="dialog"] > :not(button) { min-width: 0; }
-[data-overlay-viewport="dialog"] :is([data-slot="dialog-title"], [data-slot="dialog-description"], [data-slot="alert-dialog-description"]) { overflow-wrap: anywhere; }
-[data-overlay-viewport="dialog"] :is([data-slot="dialog-footer"], [data-slot="alert-dialog-footer"]) { min-width: 0; }
-[data-overlay-viewport="dialog"] :is([data-slot="dialog-footer"], [data-slot="alert-dialog-footer"]) button:not([data-size^="icon"]) { height: auto; min-height: 2rem; max-width: 100%; padding-block: 0.3125rem; white-space: normal; overflow-wrap: anywhere; }
 
-/* Forced Colors Mode (Windows High Contrast): system colors strip box-shadow
-   focus rings and background fills, so reinforce focus, selection, and control
-   boundaries with native outline and border keywords. */
+/* Hide closing theme menu immediately before view-transition snapshot so it never ghosts. */
+:root[data-theme-transition] [data-theme-menu] {
+  opacity: 0 !important;
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-theme-transition]::view-transition-old(root),
+  :root[data-theme-transition]::view-transition-new(root) {
+    animation-duration: 200ms;
+    animation-timing-function: var(--motion-ease-move);
+  }
+}
+
 @media (forced-colors: active) {
-  :where(
-    a,
-    button,
-    input,
-    select,
-    textarea,
-    summary,
-    [tabindex],
-    [data-slot="button"],
-    [data-slot="input"],
-    [data-slot="textarea"],
-    [data-slot="select-trigger"],
-    [data-slot="select-item"],
-    [data-slot="checkbox"],
-    [data-slot="switch"],
-    [data-slot="toggle"],
-    [data-slot="toggle-group-item"],
-    [data-slot="tabs-trigger"],
-    [data-slot="sidebar-menu-button"],
-    [data-slot="dropdown-menu-item"],
-    [data-slot="dropdown-menu-radio-item"],
-    [data-slot="dropdown-menu-checkbox-item"],
-    [data-slot="dropdown-menu-sub-trigger"],
-    [data-slot="context-menu-item"],
-    [data-slot="toast"]
-  ):focus-visible,
-  [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) {
-    outline: 2px solid Highlight !important;
+  :focus-visible {
+    outline: 2px solid Highlight;
     outline-offset: 2px;
   }
-
-  [data-slot="table-container"]:focus-visible {
-    outline-offset: -2px;
-  }
-
-  :where(
-    [data-slot="card"],
-    [data-slot="dialog-content"],
-    [data-slot="alert-dialog-content"],
-    [data-slot="popover-content"],
-    [data-slot="dropdown-menu-content"],
-    [data-slot="dropdown-menu-sub-content"],
-    [data-slot="context-menu-content"],
-    [data-slot="select-content"],
-    [data-slot="tooltip-content"],
-    [data-slot="badge"]
-  ) {
-    border: 1px solid CanvasText;
-  }
-
-  :where(
-    [data-slot="select-item"],
-    [data-slot="dropdown-menu-item"],
-    [data-slot="dropdown-menu-radio-item"],
-    [data-slot="dropdown-menu-checkbox-item"],
-    [data-slot="dropdown-menu-sub-trigger"],
-    [data-slot="context-menu-item"]
-  )[data-highlighted] {
-    background-color: Highlight;
-    color: HighlightText;
-  }
-
-  :where([data-slot="tabs-trigger"][data-active], [role="tab"][aria-selected="true"]) {
-    border-color: Highlight;
-    border-block-end: 2px solid Highlight;
-  }
-
-  :where(
-    [data-slot="toggle"][aria-pressed="true"],
-    [data-slot="toggle-group-item"][aria-pressed="true"],
-    [data-slot="sidebar-menu-button"][data-active="true"]
-  ) {
-    border: 1px solid Highlight;
-  }
-
-  .daily-cal-cell[data-selected="true"] {
-    border: 2px solid Highlight;
-  }
-
-  [data-selection-indicator="fill"] {
-    border: 1px solid Highlight;
-  }
-
-  [data-selection-indicator="underline"] {
-    border-block-end: 2px solid Highlight;
-  }
-
-  [data-slot="switch"] {
-    border: 1px solid ButtonText;
-  }
-  [data-slot="switch"][data-checked] {
-    border-color: Highlight;
-  }
-  [data-slot="switch-thumb"] {
-    border: 1px solid ButtonText;
-    background-color: ButtonText;
-  }
-
-  [data-slot="checkbox"] {
-    border-color: ButtonText;
-  }
-  [data-slot="checkbox"][data-checked] {
-    border-color: Highlight;
-  }
-}
-
-/* Middle-truncated identifiers keep the full value in the DOM for find, copy, and screen readers. */
-.short-id {
-  display: inline-flex;
-  align-items: baseline;
-  max-inline-size: min(100%, 16ch);
-  min-inline-size: 0;
-  vertical-align: baseline;
-  white-space: nowrap;
-}
-.short-id-head {
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.short-id-inline {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 0.25em;
-  min-inline-size: 0;
-  max-inline-size: 100%;
-  vertical-align: baseline;
-}
-.short-id-inline > :first-child {
-  flex: none;
-}
-.short-id-inline > .short-id {
-  flex: 0 1 auto;
-  min-inline-size: 0;
-}
-
-/* Visually mark required fields without altering label textContent or duplicating screen reader announcements. */
-[data-slot="field"]:has(:is(input, textarea, select)[required]) [data-slot="field-label"]:not(.sr-only)::after {
-  content: "*";
-  content: "*" / "";
-  margin-inline-start: -0.25rem;
-  color: var(--destructive);
 }

@@ -23,7 +23,7 @@ describe("checkout page admission", () => {
         });
         const app = createApp({ ...services, startedAt: new Date() });
         const display = t.mock.method(services.settings, "display");
-        const lookup = t.mock.method(services.orders, "publicCheckout");
+        const lookup = t.mock.method(services.orders, "publicCheckoutContext");
         assert.ok(checkoutFrontend);
         const render = t.mock.method(checkoutFrontend, "render");
         const request = (token: string, address = "192.0.2.1", forwarded = address) => app.request(
@@ -43,7 +43,10 @@ describe("checkout page admission", () => {
         assert.match(html, /请向商家获取新的付款链接/);
         assert.match(html, /prefers-color-scheme:dark/);
         assert.match(html, /收银台不存在/);
-        assert.doesNotMatch(html, /invalid-token-do-not-echo|<script|<link|\/assets\//);
+        assert.doesNotMatch(
+          html.replace(/<link rel="icon" type="image\/svg\+xml" href="\/assets\/app\/[0-9a-f]{64}\/favicon\.svg">/, ""),
+          /invalid-token-do-not-echo|<script|<link|\/assets\//,
+        );
         for (let i = 0; i < 118; i++) assert.equal((await request(`invalid-${i}`)).status, 404);
         for (const token of ["bad", canonical]) {
           const denied = await request(token);

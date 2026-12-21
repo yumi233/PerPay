@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -54,6 +54,7 @@ test("Compose contract accepts the default services and profile-gated maintenanc
   assert.equal(parsed.services.backup.environment.PERPAY_SETUP_TOKEN_ENABLED, undefined);
   assert.equal(parsed.services.maintenance.environment.PERPAY_SETUP_TOKEN_ENABLED, undefined);
   assert.equal(parsed.services.backup.healthcheck.interval, "5m");
+  assert.deepEqual(parsed.services.backup.healthcheck.test, ["CMD", "node", "dist/backup/runner.js", "probe"]);
   assert.equal(parsed.services.backup.healthcheck.timeout, "10s");
   assert.deepEqual(parsed.services.app.volumes, [
     "perpay-data:/data",
@@ -70,6 +71,66 @@ test("Compose contract accepts the default services and profile-gated maintenanc
     "perpay-backups:/backups",
     "perpay-secrets:/run/perpay-secrets:ro",
   ]);
+});
+
+test("release keeps the annotated tag and only retries its original commit from a workflow repair", {
+  skip: process.platform === "win32" && !process.env.PERPAY_TEST_BASH,
+}, () => {
+  const workflow = parse(releaseWorkflowText);
+  const steps = workflow.jobs.verify.steps;
+  assert.equal(steps[0].with.ref, "${{ github.sha }}");
+  assert.equal(steps[0].with["fetch-depth"], 0);
+  assert.equal(workflow.on.workflow_dispatch.inputs.tag_object.required, true);
+  const select = steps.find(step => step.id === "target");
+  assert.equal(select.env.EXPECTED_TAG_OBJECT, "${{ inputs.tag_object }}");
+  assert.equal(steps.find(step => step.id === "release").env.RELEASE_TAG, "${{ steps.target.outputs.tag }}");
+  assert.equal(workflow.jobs.publish.env.RELEASE_TAG, "v${{ needs.verify.outputs.version }}");
+
+  const cwd = mkdtempSync(join(tmpdir(), "perpay-release-tag-"));
+  const env = { ...process.env, GITHUB_OUTPUT: ".git/outputs" };
+  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete env[key];
+  const git = (...args) => {
+    const result = spawnSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+      "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", ...args], { cwd, env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const run = (event, ref, expected = "") => spawnSync(process.env.PERPAY_TEST_BASH ?? "bash",
+    ["--noprofile", "--norc", "-c", select.run], { cwd, encoding: "utf8", env: {
+      ...env, GITHUB_EVENT_NAME: event, GITHUB_REF: ref, GITHUB_REF_NAME: ref.split("/").at(-1),
+      EXPECTED_TAG_OBJECT: expected,
+    } });
+  try {
+    git("init", "-b", "main");
+    writeFileSync(join(cwd, "package.json"), '{"version":"1.2.0"}\n');
+    git("add", "package.json");
+    git("commit", "-m", "release");
+    git("tag", "-a", "v1.2.0", "-m", "original release");
+    const tag = git("rev-parse", "refs/tags/v1.2.0");
+    const commit = git("rev-parse", "HEAD");
+    assert.notEqual(tag, commit);
+    const push = run("push", "refs/tags/v1.2.0");
+    assert.equal(push.status, 0, push.stderr);
+    assert.equal(git("rev-parse", "refs/tags/v1.2.0"), tag);
+
+    mkdirSync(join(cwd, ".github", "workflows"), { recursive: true });
+    writeFileSync(join(cwd, ".github", "workflows", "release.yml"), releaseWorkflowText);
+    git("add", ".github/workflows/release.yml");
+    git("commit", "-m", "workflow repair");
+    assert.notEqual(run("push", "refs/tags/v1.2.0").status, 0);
+    assert.notEqual(run("workflow_dispatch", "refs/heads/dev", tag).status, 0);
+    assert.notEqual(run("workflow_dispatch", "refs/heads/main", commit).status, 0);
+    const retry = run("workflow_dispatch", "refs/heads/main", tag);
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.equal(git("rev-parse", "HEAD"), commit);
+    assert.deepEqual(readFileSync(join(cwd, ".git", "outputs"), "utf8").trim().split(/\r?\n/),
+      ["tag=v1.2.0", "tag=v1.2.0"]);
+    git("switch", "main");
+    writeFileSync(join(cwd, "app.js"), "changed\n");
+    git("add", "app.js");
+    git("commit", "-m", "application changed");
+    assert.notEqual(run("workflow_dispatch", "refs/heads/main", tag).status, 0);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
 test("Compose keeps every service on the shared image when changing a tag or digest", () => {
@@ -192,10 +253,77 @@ test("the application image contains only the pinned Node runtime and applicatio
   assert.equal(existsSync(new URL("../third_party/restic/LICENSE", import.meta.url)), false);
 });
 
+test("the copied Bash upgrade preserves the active project and does not stop services on a failed preflight", {
+  skip: process.platform === "win32" && !process.env.PERPAY_TEST_BASH,
+}, () => {
+  const script = readFileSync(new URL("../web/src/lib/compose-upgrade.sh", import.meta.url), "utf8")
+    .replace("__PERPAY_VERSION__", "1.2.0");
+  const target = "ghcr.io/mashiro0619/perpay:1.2.0";
+  const docker = `
+    docker() {
+      echo "$*" >> actions
+      case "$*" in
+        "inspect "*config_files*) realpath "$COMPOSE_FILE" ;;
+        "inspect "*project*) echo "$COMPOSE_PROJECT_NAME" ;;
+        "inspect "*) echo ghcr.io/mashiro0619/perpay:latest ;;
+        "image inspect "*) echo 1.2.0 ;;
+        *" ps --status running -q app") echo test-app ;;
+        "compose -p shop "*' config --images '*)
+          printf '%s\\n' "$target" "$target" "$target"
+          if [ "$scenario" = inconsistent ]; then echo other-image; fi ;;
+        "compose -p shop "*' pull '*)
+          if [ "$scenario" = offline ]; then return 1; fi ;;
+        "compose -p shop "*' stop app backup'|"compose -p shop "*' up '*|"compose -p shop "*' ps') ;;
+        *) return 2 ;;
+      esac
+    }
+  `;
+  for (const scenario of ["wrong-anchor", "inconsistent", "offline", "success"]) {
+    const cwd = mkdtempSync(join(tmpdir(), "perpay-upgrade-"));
+    try {
+      const path = join(cwd, "shop.yml");
+      const original = scenario === "wrong-anchor" ? validCompose.replace("x-perpay-image:", "x-custom:") : validCompose;
+      writeFileSync(path, original);
+      const result = spawnSync(process.env.PERPAY_TEST_BASH ?? "bash", ["--noprofile", "--norc", "-c", docker + script], {
+        cwd, encoding: "utf8", windowsHide: true, input: "1.2.0\n",
+        env: { ...process.env, COMPOSE_PROJECT_NAME: "shop", COMPOSE_FILE: "shop.yml", target, scenario },
+      });
+      const actions = readFileSync(join(cwd, "actions"), "utf8");
+      if (scenario === "success") {
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(actions, /pull app backup maintenance[\s\S]+stop app backup[\s\S]+up -d --pull never/u);
+        assert.equal(inspectComposeContract(readFileSync(path, "utf8")).image, target);
+        const previous = readdirSync(cwd).find(file => file.startsWith("shop.yml.previous."));
+        assert.ok(previous);
+        assert.equal(readFileSync(join(cwd, previous), "utf8"), original);
+      } else {
+        assert.notEqual(result.status, 0);
+        assert.equal(actions.includes(" pull "), scenario === "offline");
+        assert.doesNotMatch(actions, / stop | up /u);
+        assert.equal(readFileSync(path, "utf8"), original);
+      }
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  }
+});
+
 test("release builds, scans, verifies, and publishes fixed and latest images", () => {
   const workflow = parse(releaseWorkflowText);
-  assert.deepEqual(Object.keys(workflow.jobs), ["verify", "ui", "publish"]);
-  assert.deepEqual(workflow.jobs.publish.needs, ["verify", "ui"]);
+  assert.deepEqual(Object.keys(workflow.jobs), ["verify", "ui", "images", "qualify", "publish"]);
+  assert.deepEqual(workflow.jobs.images.needs, ["verify", "ui"]);
+  assert.deepEqual(workflow.jobs.qualify.needs, ["verify", "images"]);
+  assert.deepEqual(workflow.jobs.publish.needs, ["verify", "images", "qualify"]);
+  assert.deepEqual(workflow.jobs.qualify.strategy.matrix.include, [
+    { runner: "ubuntu-24.04", arch: "amd64" }, { runner: "ubuntu-24.04-arm", arch: "arm64" },
+  ]);
+  const native = workflow.jobs.qualify.steps.find(step => step.env?.CANDIDATE_IMAGE);
+  assert.equal(native.env.CANDIDATE_IMAGE, "${{ env.IMAGE_NAME }}@${{ needs.images.outputs[matrix.arch] }}");
+  assert.match(native.run, /for baseline in 1\.1\.0 1\.1\.1/u);
+  assert.match(native.run, /--phase=upgrade/u);
+  assert.match(native.run, /--phase=storage/u);
+  assert.ok(native.run.replaceAll("\\\n", " ").replace(/\s+/gu, " ")
+    .includes('run-linux-validation.mjs --phase=recovery --candidate-image="$CANDIDATE_IMAGE"'));
+  assert.equal(native["continue-on-error"], undefined);
+  assert.equal(workflow.jobs.qualify["continue-on-error"], undefined);
   assert.equal(workflow.jobs.publish.if, undefined, "publication requires every dependency to pass");
   const ui = workflow.jobs.ui;
   assert.equal(ui.needs, "verify");
@@ -229,7 +357,8 @@ test("release builds, scans, verifies, and publishes fixed and latest images", (
   assert.match(gates?.run ?? "", /npm audit --audit-level=high/u);
 
   const publishSteps = workflow.jobs.publish.steps;
-  const builds = publishSteps.filter((step) => step.uses?.includes("docker/build-push-action@"));
+  const imageSteps = workflow.jobs.images.steps;
+  const builds = imageSteps.filter((step) => step.uses?.includes("docker/build-push-action@"));
   assert.equal(builds.length, 2);
   assert.deepEqual(builds.map((step) => step.with.platforms).sort(), [
     "linux/amd64",
@@ -241,7 +370,7 @@ test("release builds, scans, verifies, and publishes fixed and latest images", (
     assert.equal(build.with.provenance, false);
   }
 
-  const scans = publishSteps.filter((step) => step.uses?.includes("aquasecurity/trivy-action@"));
+  const scans = imageSteps.filter((step) => step.uses?.includes("aquasecurity/trivy-action@"));
   assert.equal(scans.length, 2);
   for (const scan of scans) {
     assert.equal(scan.with.version, "v0.70.0");
@@ -254,6 +383,9 @@ test("release builds, scans, verifies, and publishes fixed and latest images", (
     (step) => step.name === "Publish or verify the fixed version image",
   );
   assert.ok(fixedImage);
+  assert.equal(fixedImage.env.RELEASE_AMD64_DIGEST, "${{ needs.images.outputs.amd64 }}");
+  assert.equal(fixedImage.env.RELEASE_ARM64_DIGEST, "${{ needs.images.outputs.arm64 }}");
+  assert.match(fixedImage.run, /RELEASE_TAG_OBJECT/u);
   assert.match(fixedImage.run, /registry-manifest-status\.mjs/u);
   assert.match(fixedImage.run, /both existing platform manifests are byte-identical/u);
   assert.match(fixedImage.run, /tag_state/u);
@@ -296,6 +428,7 @@ test("release builds, scans, verifies, and publishes fixed and latest images", (
     "value.status!=='not_ready'",
     "node dist/backup/runner.js run-once",
     "node dist/backup/runner.js list-backups",
+    "node dist/backup/runner.js probe",
     "node dist/backup/runner.js health",
     "compose stop backup",
     "compose stop app",
@@ -308,14 +441,19 @@ test("release builds, scans, verifies, and publishes fixed and latest images", (
 
   const publish = publishSteps.find((step) => step.name === "Publish the GitHub Release");
   assert.ok(smoke);
+  assert.match(smoke.run, /admin_smoke initialize[\s\S]+runner\.js run-once/u);
   assert.ok(latest);
   assert.ok(publish);
-  assert.equal(publishSteps.indexOf(smoke) < publishSteps.indexOf(latest), true);
+  assert.equal(smoke.env.PINNED_IMAGE, "${{ env.IMAGE_NAME }}@${{ needs.images.outputs.amd64 }}");
+  assert.ok(publishSteps.indexOf(render) < publishSteps.indexOf(smoke));
+  assert.ok(publishSteps.indexOf(smoke) < publishSteps.indexOf(fixedImage));
+  assert.ok(publishSteps.indexOf(fixedImage) < publishSteps.indexOf(latest));
+  assert.ok(latest.run.includes('"${IMAGE_NAME}@${RELEASE_IMAGE_DIGEST}"'));
   assert.equal(publishSteps.indexOf(latest) < publishSteps.indexOf(publish), true);
   assert.match(publish?.run ?? "", /gh release create/u);
   assert.match(publish?.run ?? "", /release-assets\/docker-compose\.yml release-assets\/demo\.zip/u);
-  assert.match(publish?.run ?? "", /docs\/releases\/\$\{GITHUB_REF_NAME\}\.md/u);
-  assert.match(publish?.run ?? "", /--title "PerPay \$GITHUB_REF_NAME"/u);
+  assert.match(publish?.run ?? "", /docs\/releases\/\$\{RELEASE_TAG\}\.md/u);
+  assert.match(publish?.run ?? "", /--title "PerPay \$RELEASE_TAG"/u);
   assert.match(publish?.run ?? "", /镜像与附件/u);
   assert.match(publish?.run ?? "", /调用示例校验值/u);
   assert.doesNotMatch(publish?.run ?? "", /First installation:|Verify the attachment|## Container image/u);
@@ -330,7 +468,7 @@ test("release builds, scans, verifies, and publishes fixed and latest images", (
   assert.equal(workflow.jobs.verify.outputs.prerelease, "${{ steps.release.outputs.prerelease }}");
   assert.match(render.run, /expected_image="\$\{IMAGE_NAME\}:\$\{RELEASE_COMPOSE_TAG\}"/u);
   assert.match(releaseWorkflowText, /\$\{IMAGE_NAME\}:latest/u);
-  assert.doesNotMatch(releaseWorkflowText, /attest-build-provenance|\.sbom|candidate|bootstrap/iu);
+  assert.doesNotMatch(releaseWorkflowText, /attest-build-provenance|\.sbom|bootstrap/iu);
   assert.equal(
     [...releaseWorkflowText.matchAll(/secrets\.([A-Za-z0-9_]+)/gu)].every(
       (match) => match[1] === "GITHUB_TOKEN",
@@ -400,15 +538,20 @@ test("container validation is manual and exercises the real deployment lifecycle
     '.[0].Config.Labels["org.opencontainers.image.revision"] == $revision',
   ]) assert.ok(build?.run.includes(required), `missing platform build verification: ${required}`);
   assert.ok(steps.some((step) => step.uses?.includes("aquasecurity/trivy-action@")));
-  assert.equal(workflow.jobs.validate.env.RC1_IMAGE,
-    "ghcr.io/mashiro0619/perpay:1.0.0-rc.1@sha256:5c2fbd8f8d8382ba4ecd49dab3e42f0cf770a33dcd808ef65af9a1fda772f59c");
-  const storage = steps.find(step => step.name === "Validate historical upgrade with the production temporary storage limits");
-  assert.ok(storage?.run.includes('docker pull --platform "linux/${ARCHITECTURE}" "$RC1_IMAGE"'));
-  assert.ok(storage?.run.includes("node scripts/validation/run-linux-validation.mjs --phase=storage"));
-  assert.ok(storage?.run.includes('--rc1-image="$RC1_IMAGE" --candidate-image="$IMAGE"'));
-  const storageEvidence = steps.find(step => step.name === "Preserve storage validation evidence");
-  assert.equal(storageEvidence?.if, "always()");
-  assert.equal(storageEvidence?.with.path, ".scratch/container-storage-validation/*/result.json");
+  const validation = steps.find(step => step.run?.includes("for baseline in 1.1.0 1.1.1; do"));
+  for (const required of [
+    'image="ghcr.io/mashiro0619/perpay:${baseline}"',
+    'docker pull --platform "linux/${ARCHITECTURE}" "$image"',
+    "for phase in upgrade storage; do",
+    'node scripts/validation/run-linux-validation.mjs --phase="$phase"',
+    '--baseline-image="$image" --baseline-version="$baseline" --candidate-image="$IMAGE"',
+  ]) assert.ok(validation?.run.includes(required), `missing upgrade validation: ${required}`);
+  assert.ok(steps.some(step => step.run?.includes('run-linux-validation.mjs --phase=recovery --candidate-image="$IMAGE"')));
+  const evidence = steps.find(step => step.name === "Preserve validation reports");
+  assert.equal(evidence?.if, "always()");
+  assert.equal(evidence?.with.path, ".scratch/linux-validation/*/result.json");
+  assert.equal(evidence?.with["include-hidden-files"], true);
+  assert.equal(evidence?.with["if-no-files-found"], "error");
   const smoke = steps.find(
     (step) => step.name === "Exercise Compose, backup, restore, and persistence",
   );
@@ -420,8 +563,15 @@ test("container validation is manual and exercises the real deployment lifecycle
     "compose_with_maintenance config --services | LC_ALL=C sort",
     "compose_with_maintenance config --images",
     "http://127.0.0.1:6190/healthz",
+    'docker pause "$app_container"',
+    "sleep 35",
+    'docker unpause "$app_container"',
+    "database_lease_recovered",
+    '.Status == "healthy" and .Log[-1].ExitCode == 0 and .Log[-1].End != $previous',
+    "{{.State.StartedAt}} {{.RestartCount}}",
     "node dist/backup/runner.js run-once",
     "node dist/backup/runner.js list-backups",
+    "node dist/backup/runner.js probe",
     "node dist/backup/runner.js health",
     "compose run --rm --no-deps maintenance",
     "--confirm-replace-current-database",

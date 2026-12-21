@@ -118,11 +118,7 @@ it('scopes list, lookup, pagination, export, and detail without changing global 
         for (const suffix of ['', '/checkout', '/notifications/deliveries'])
             assert.equal((await f.req(base + '/orders/' + ob.orderId + suffix)).status, 404);
         assert.equal((await f.req('/orders/' + ob.orderId)).status, 200);
-        assert.equal((await (await f.req(base + '/orders/by-merchant-no/same')).json() as {
-            data: {
-                order_id: string;
-            };
-        }).data.order_id, oa.orderId);
+        assert.equal((await f.req(base + '/orders/by-merchant-no/same')).status, 404);
         const csv = await (await f.req(base + '/orders/export', 'POST', { created_from: new Date(f.now() + 8 * 3600000).toISOString().slice(0, 10), created_to: new Date(f.now() + 8 * 3600000).toISOString().slice(0, 10) })).text();
         assert.ok(csv.includes(oa.orderId));
         assert.ok(!csv.includes(ob.orderId));
@@ -135,12 +131,12 @@ it('scopes list, lookup, pagination, export, and detail without changing global 
                     created: number;
                 };
                 pending: {
-                    conflicts: null;
+                    orders: number;
                 };
             };
         };
         assert.equal(aggregate.data.orders.created, 2);
-        assert.equal(aggregate.data.pending.conflicts, null);
+        assert.equal("conflicts" in aggregate.data.pending, false);
     }
     finally {
         f.close();
@@ -151,7 +147,8 @@ it('filters site-conflicting manual ledger candidates before pagination', async 
     try {
         const a = f.createSite('Manual scope A'), b = f.createSite('Manual scope B');
         const target = f.order(a.clientId, 'manual-scope-target');
-        const now = f.now();
+        // The fixture clock starts ten seconds behind the durable order clock.
+        const now = target.createdAt;
         const window = {
             start: new Date(now - 60_000 + 8 * 3600000).toISOString().slice(0, 19).replace('T', ' '),
             end: new Date(now + 60 * 60_000 + 8 * 3600000).toISOString().slice(0, 19).replace('T', ' '),
@@ -264,7 +261,8 @@ it('filters site-conflicting manual ledger candidates before pagination', async 
             const globalNext = await page(query + '&cursor=' + encodeURIComponent(globalFirst.page.next_cursor));
             assert.equal(globalNext.page.next_cursor, null);
             const globalIds = [...ids(globalFirst), ...ids(globalNext)];
-            const expectedGlobal = [...foreignEntries.map(entry => entry.ledgerEntryId), conflictedEntry.ledgerEntryId, ...expected];
+            assert.ok(!globalIds.includes(conflictedEntry.ledgerEntryId));
+            const expectedGlobal = [...foreignEntries.map(entry => entry.ledgerEntryId), ...expected];
             assert.equal(globalIds.length, expectedGlobal.length);
             assert.deepEqual(new Set(globalIds), new Set(expectedGlobal));
             assert.equal((await f.req(sitePath + '&cursor=' + encodeURIComponent(globalFirst.page.next_cursor))).status, 422);
@@ -285,23 +283,26 @@ it('validates ownership inside financial writes and idempotent replay, preservin
         const entry = f.credit(oa.payableAmountCents), base = '/sites/' + a.clientId;
         assert.equal((await f.req(base + '/reconciliation/ledger-entries/' + entry.ledgerEntryId)).status, 404);
         assert.equal((await f.req(base + '/reconciliation/ledger-entries/' + entry.ledgerEntryId + '?order_id=' + oa.orderId)).status, 200);
-        const bad = { financial_operation_id: randomUUID(), order_id: ob.orderId, ledger_entry_id: entry.ledgerEntryId, reason: 'test' };
+        const bad = { financial_operation_id: randomUUID(), order_id: ob.orderId, ledger_entry_id: entry.ledgerEntryId, reason: 'test',
+            order_version: ob.version, ledger_match_count: 0 };
         assert.equal((await f.req(base + '/reconciliation/settlements/manual', 'POST', bad)).status, 404);
-        const input = { ...bad, financial_operation_id: randomUUID(), order_id: oa.orderId };
+        const input = { ...bad, financial_operation_id: randomUUID(), order_id: oa.orderId, order_version: oa.version };
         const response = await f.req(base + '/reconciliation/settlements/manual', 'POST', input);
         assert.equal(response.status, 200, await response.clone().text());
         assert.equal((await f.req('/sites/' + b.clientId + '/reconciliation/settlements/manual', 'POST', input)).status, 404);
         assert.equal((await f.req('/reconciliation/settlements/manual', 'POST', input)).status, 200);
         const mark = { operation_id: randomUUID(), version: 0, marked: true };
-        assert.equal((await f.req(base + '/orders/' + oa.orderId + '/refund-mark', 'PUT', mark)).status, 200);
-        assert.throws(() => setAdminRefundMark(f.database, oa.orderId, mark, { actorId: 'admin', expectedClientId: b.clientId }), /当前网站/);
         const match = f.reconciliation.paymentMatchDetailsForOrder(oa.orderId)[0]!;
         const matchId = match.paymentMatch.paymentMatchId;
+        assert.equal((await f.req(base + '/orders/' + oa.orderId + '/refund-mark', 'PUT', {
+            ...mark, order_version: match.order.version, payment_match_id: matchId,
+        })).status, 200);
+        assert.throws(() => setAdminRefundMark(f.database, oa.orderId, mark, { actorId: 'admin', expectedClientId: b.clientId }), /当前网站/);
         assert.equal((await f.req('/sites/' + b.clientId + '/reconciliation/matches/' + matchId)).status, 404);
         const reverse = { financial_operation_id: randomUUID(), reason: 'test reversal' };
         assert.equal((await f.req(base + '/reconciliation/matches/' + matchId + '/actions/reverse', 'POST', reverse)).status, 200);
         assert.equal((await f.req(base + '/reconciliation/matches/' + matchId + '/actions/reverse', 'POST', reverse)).status, 200);
-        const cross = { financial_operation_id: randomUUID(), order_id: ob.orderId, ledger_entry_id: entry.ledgerEntryId, reason: 'cross site' };
+        const cross = { ...bad, financial_operation_id: randomUUID(), ledger_match_count: 1, reason: 'cross site' };
         const denied = await f.req('/sites/' + b.clientId + '/reconciliation/settlements/manual', 'POST', cross);
         assert.equal(denied.status, 409);
         assert.equal((await denied.json() as {
@@ -338,11 +339,8 @@ it('batch overview uses bounded aggregate queries, pagination binding and curren
         assert.equal(rows.find(s => s.client_id === b.clientId)!.pending_orders, 1);
         assert.equal(rows.find(s => s.client_id === a.clientId)!.confirmed_count, 1);
         assert.equal(rows.find(s => s.client_id === a.clientId)!.confirmed_amount_cents, paid.payableAmountCents);
-        assert.equal(overview.period.to, new Date(f.now() + 8 * 3600000).toISOString().slice(0, 10));
-        assert.equal(Date.parse(overview.period.to) - Date.parse(overview.period.from), 6 * 86400000);
-        assert.deepEqual(next.period, overview.period);
-        assert.equal(overview.max_confirmed_amount_cents, paid.payableAmountCents);
-        assert.equal(next.max_confirmed_amount_cents, paid.payableAmountCents);
+        assert.equal(overview.total_confirmed_amount_cents, paid.payableAmountCents);
+        assert.equal(next.total_confirmed_amount_cents, paid.payableAmountCents);
         assert.ok(rows.every(row => !("daily" in row)));
         assert.throws(() => siteOverview(f.database, new URLSearchParams('range=7&cursor=' + encodeURIComponent(overview.page.next_cursor!)), f.now()), /游标/);
         assert.throws(() => siteOverview(f.database, new URLSearchParams('q=Batch&range=30&cursor=' + encodeURIComponent(overview.page.next_cursor!)), f.now()), /游标/);
@@ -351,15 +349,13 @@ it('batch overview uses bounded aggregate queries, pagination binding and curren
         const payload = await response.json() as ReturnType<typeof siteOverview>;
         assert.equal(payload.data.length, 2);
         assert.deepEqual(payload.data, rows.toSorted((left, right) => left.client_id.localeCompare(right.client_id)));
-        assert.deepEqual(payload.period, overview.period);
-        assert.equal(payload.max_confirmed_amount_cents, paid.payableAmountCents);
+        assert.equal(payload.total_confirmed_amount_cents, paid.payableAmountCents);
         for (const [q, expectedSites] of [['Batch B', 1], ['no matching site', 0]] as const) {
             const filteredResponse = await f.req('/sites/overview?range=7&q=' + encodeURIComponent(q));
             assert.equal(filteredResponse.status, 200);
             const filtered = await filteredResponse.json() as ReturnType<typeof siteOverview>;
             assert.equal(filtered.data.length, expectedSites);
-            assert.deepEqual(filtered.period, overview.period);
-            assert.equal(filtered.max_confirmed_amount_cents, paid.payableAmountCents);
+            assert.equal(filtered.total_confirmed_amount_cents, paid.payableAmountCents);
         }
     }
     finally {
@@ -519,10 +515,12 @@ it('covers every registered site route with real foreign resources and scoped po
             operation_id: randomUUID(),
             items: [{ type: 'FINANCIAL_EXCEPTION', resource_id: foreign.exceptionId }],
         };
-        const mark = { operation_id: randomUUID(), version: 0, marked: true };
+        const mark = { operation_id: randomUUID(), version: 0, marked: true,
+            order_version: foreign.paid.version + 1, payment_match_id: foreign.matchId };
         const restore = { operation_id: randomUUID() };
         const redeliver = { redelivery_id: randomUUID(), reason: 'matrix receiver repaired' };
         const manual = { financial_operation_id: randomUUID(), order_id: foreign.manual.orderId,
+            order_version: foreign.manual.version, ledger_match_count: 0,
             ledger_entry_id: foreign.manualEntry.ledgerEntryId, reason: 'matrix manual confirmation' };
         const reverse = { financial_operation_id: randomUUID(), reason: 'matrix correction' };
         const testPayment = { test_payment_id: randomUUID(), amount_cents: 100 };
@@ -537,7 +535,6 @@ it('covers every registered site route with real foreign resources and scoped po
             'GET /orders': { path: '/orders' + foreignOrderQuery, queryBoundaryOnly: true },
             'POST /orders/export': { path: '/orders/export' + foreignOrderQuery, body: exportBody, queryBoundaryOnly: true },
             'POST /test-payments': { path: '/test-payments' + foreignOrderQuery, body: testPayment, queryBoundaryOnly: true },
-            'GET /orders/by-merchant-no/:merchantOrderNo': { path: '/orders/by-merchant-no/' + foreign.paid.merchantOrderNo },
             'GET /orders/:orderId': { path: '/orders/' + foreign.paid.orderId },
             'GET /orders/:orderId/checkout': { path: `/orders/${foreign.paid.orderId}/checkout`, successStatus: 302 },
             'GET /orders/:orderId/notifications/deliveries': { path: `/orders/${foreign.paid.orderId}/notifications/deliveries` },

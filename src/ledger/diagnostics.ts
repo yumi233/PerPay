@@ -41,16 +41,35 @@ export function readLedgerFailureDiagnostic(database: AppDatabase, accountKey: s
     const running = connection.prepare(`SELECT ${columns} FROM ingest_runs WHERE provider_account_key = ? AND status = 'RUNNING' LIMIT 2`).all(account) as unknown as Run[];
     const recent = connection.prepare(`SELECT ${columns} FROM ingest_runs WHERE provider_account_key = ? ORDER BY started_at DESC, ingest_run_id LIMIT 32`).all(account) as unknown as Run[];
     const candidates = new Map([...running, ...recent].map(run => [run.ingest_run_id, run]));
-    const statement = connection.prepare(
+    const exactStatement = connection.prepare(
       `SELECT error_code, details_json, occurred_at FROM ingest_errors
        WHERE ingest_run_id = ? AND occurred_at = ? AND error_code = ?
        ORDER BY occurred_at DESC, ingest_error_id DESC LIMIT 1`,
     );
+    const boundedStatement = connection.prepare(
+      `SELECT error_code, details_json, occurred_at FROM ingest_errors
+       WHERE ingest_run_id = ? AND occurred_at <= ? AND error_code = ?
+       ORDER BY occurred_at DESC, ingest_error_id DESC LIMIT 1`,
+    );
+    type ErrorRow = { error_code: string; details_json: string; occurred_at: bigint };
+    let matched: { run: Run; row: ErrorRow } | null = null;
     for (const run of candidates.values()) {
-      const row = statement.get(run.ingest_run_id, schedule.updated_at, schedule.last_error_code) as {
-        error_code: string; details_json: string; occurred_at: bigint;
-      } | undefined;
-      if (!row) continue;
+      const row = exactStatement.get(run.ingest_run_id, schedule.updated_at, schedule.last_error_code) as ErrorRow | undefined;
+      if (row) {
+        matched = { run, row };
+        break;
+      }
+    }
+    if (!matched) {
+      for (const run of candidates.values()) {
+        const row = boundedStatement.get(run.ingest_run_id, schedule.updated_at, schedule.last_error_code) as ErrorRow | undefined;
+        if (row && (!matched || row.occurred_at > matched.row.occurred_at)) {
+          matched = { run, row };
+        }
+      }
+    }
+    if (matched) {
+      const { run, row } = matched;
       const details: unknown = JSON.parse(row.details_json);
       if (!details || typeof details !== "object" || Array.isArray(details)) throw new Error("invalid failure details");
       const record = details as Record<string, unknown>;
@@ -81,7 +100,7 @@ function diagnosticReason(code: string, reason: unknown): string {
   }
   switch (code) {
     case "pagination_invalid": case "response_invalid_shape": return "账单页未通过校验，请保留失败窗口和错误记录进行排查";
-    case "remote_authentication_failed": case "request_signing_failed": return "支付宝身份验证失败，请检查当前应用和密钥配置";
+    case "remote_authentication_failed": return "支付宝身份验证失败，请检查当前应用和密钥配置";
     case "remote_authorization_failed": return "支付宝查询权限不足，请检查应用授权";
     case "remote_rate_limited": return "支付宝限制了查询频率，系统会遵守退避时间";
     case "transport_network": case "transport_timeout": return "支付宝查询连接失败或超时，请检查网络";

@@ -14,6 +14,7 @@ export type * from "./generated/types.gen";
 export const sessionKey = ["session"] as const;
 let sessionGeneration = 0;
 let sessionController = new AbortController();
+let loggingOut = false;
 const requestGenerations = new WeakMap<Request, number>();
 const mutationGenerations = new WeakMap<object, number>();
 let restoreSessionHold: string | null = null;
@@ -36,6 +37,10 @@ export function setRestoreSessionHold(operationId: string | null): void {
 
 export function getSessionRequestGeneration(): number {
   return sessionGeneration;
+}
+
+export function setLoggingOut(active: boolean): void {
+  loggingOut = active;
 }
 
 export function invalidateSessionRequests(): void {
@@ -95,14 +100,34 @@ client.setConfig({
   fetch: (input, init) => {
     const unattended =
       input instanceof Request && input.headers.get("X-PerPay-Unattended") === "1";
-    if (!unattended) return globalThis.fetch(input, init);
-    const lowPriorityInit: PriorityRequestInit = { ...init, priority: "low" };
-    return globalThis.fetch(input, lowPriorityInit);
+    const isLogout =
+      input instanceof Request &&
+      new URL(input.url).pathname.endsWith("/session/logout");
+    const baseSignal = input instanceof Request ? input.signal : init?.signal;
+    const mergedSignal =
+      !isLogout &&
+      baseSignal &&
+      baseSignal !== sessionController.signal &&
+      typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.any === "function"
+        ? AbortSignal.any([sessionController.signal, baseSignal])
+        : baseSignal;
+    if (!unattended && mergedSignal === baseSignal) return globalThis.fetch(input, init);
+    const nextInit: PriorityRequestInit = {
+      ...init,
+      ...(mergedSignal !== baseSignal ? { signal: mergedSignal } : {}),
+      ...(unattended ? { priority: "low" } : {}),
+    };
+    return globalThis.fetch(input, nextInit);
   },
 });
 
 client.interceptors.request.use((request) => {
   request.signal.throwIfAborted();
+  const reqPath = new URL(request.url).pathname;
+  if (loggingOut && !reqPath.endsWith("/session/logout")) {
+    throw new DOMException("正在退出登录，已取消并发后台请求。", "AbortError");
+  }
   requestGenerations.set(request, sessionGeneration);
   if (!isSameOriginUrl(request.url, window.location.href)) {
     throw new Error("管理请求不能发送到其他业务网站。");
@@ -111,11 +136,15 @@ client.interceptors.request.use((request) => {
     if (restoreSessionHold !== null) {
       throw new ApiError(undefined, { error: {
         code: "maintenance_in_progress",
-        message: "恢复任务已提交，请在备份设置中查看结果，完成后重新登录。",
+        message: "恢复任务已提交，请在系统运维中查看结果，完成后重新登录。",
       } });
     }
     const path = new URL(request.url).pathname;
-    if (isReadOnlyDemo() && !["/api/admin/v1/session/login", "/api/admin/v1/session/logout", "/api/admin/v1/orders/export", "/api/admin/v1/audit-events/export"].includes(path)) {
+    if (
+      isReadOnlyDemo()
+      && !["/api/admin/v1/session/login", "/api/admin/v1/session/logout", "/api/admin/v1/orders/export", "/api/admin/v1/audit-events/export"].includes(path)
+      && !/^\/api\/admin\/v1\/sites\/[^/]+\/orders\/export$/.test(path)
+    ) {
       throw new ApiError(undefined, {error:{code:"demo_read_only",message:"当前操作不可用。"}});
     }
     const token = readCsrfToken();
@@ -130,7 +159,12 @@ client.interceptors.request.use((request) => {
 client.interceptors.response.use((response, request) => {
   requireCurrentGeneration(requestGenerations.get(request));
   request.signal.throwIfAborted();
-  if (response.status === 401 && restoreSessionHold === null && !/\/session(?:\/login)?$|\/setup$/.test(new URL(request.url).pathname)) {
+  if (
+    response.status === 401 &&
+    !loggingOut &&
+    restoreSessionHold === null &&
+    !/\/session(?:\/(?:login|logout))?$|\/setup$/.test(new URL(request.url).pathname)
+  ) {
     window.dispatchEvent(new Event("perpay:session-expired"));
   }
   return response;
@@ -177,7 +211,15 @@ export const queryClient = new QueryClient({
 });
 
 export async function refreshOperationalData({ includeStatus = true }: { includeStatus?: boolean } = {}): Promise<void> {
-  await queryClient.invalidateQueries({ predicate: (query) => !["session", "settings", "official-update", ...(!includeStatus ? ["status"] : [])].includes(String(query.queryKey[0])) });
+  const preserved = new Set([
+    "session",
+    "settings",
+    "official-update",
+    "audit-events",
+    "audit-event",
+    ...(!includeStatus ? ["status"] : []),
+  ]);
+  await queryClient.invalidateQueries({ predicate: (query) => !preserved.has(String(query.queryKey[0])) });
 }
 
 // Retain public branding across logout while reacting to saved/refreshed settings.

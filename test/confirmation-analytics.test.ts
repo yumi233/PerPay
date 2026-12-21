@@ -41,14 +41,21 @@ it("retains each confirmation amount across Beijing midnight, reversal and confi
     const firstAmount = original.amountCents, otherAmount = other.amountCents, nextAmount = firstAmount + 3;
     const before = systemAnalytics(f.database, 7, firstDay + 10_000, alpha.clientId);
     assert.deepEqual(before.confirmations, { count: 1, amount_cents: firstAmount });
+    assert.equal(before.orders.current_received_amount_cents, firstAmount);
 
     reconciliation.reverseSettlement({ financialOperationId: randomUUID(), paymentMatchId: first.paymentMatchId,
       actorId: "admin", reason: "原付款需重新核对", now: midnight + 1_000 });
+    const disputed = systemAnalytics(f.database, 7, midnight + 1_000, alpha.clientId);
+    assert.equal(disputed.orders.current_received_amount_cents, 0);
+    assert.deepEqual(disputed.confirmations, before.confirmations);
     const replacement = credit("replacement-confirmation", nextAmount, midnight + 2_000);
     reconciliation.settleManually({ financialOperationId: randomUUID(), orderId: originalOrder.orderId,
       ledgerEntryId: replacement.ledgerEntryId, actorId: "admin", reason: "核对实际付款流水后重新确认", now: secondDay });
     f.setNow(secondDay);
     assert.equal(f.orders.forSite(alpha.clientId).get(originalOrder.orderId).payment.receivedAmountCents, nextAmount);
+    assert.equal(systemAnalytics(f.database, 7, secondDay, alpha.clientId).orders.current_received_amount_cents, nextAmount);
+    assert.equal(systemAnalytics(f.database, 7, secondDay).orders.current_received_amount_cents, nextAmount + otherAmount);
+    assert.equal(systemAnalytics(f.database, 7, secondDay + 6 * DAY, alpha.clientId).orders.current_received_amount_cents, 0);
 
     for (const range of [7, 30, 90]) {
       const originalDay = systemAnalytics(f.database, range, firstDay + 10_000, alpha.clientId);
@@ -66,7 +73,7 @@ it("retains each confirmation amount across Beijing midnight, reversal and confi
       assert.equal(overview.data.find(site => site.client_id === alpha.clientId)!.confirmed_count, 2);
       assert.equal(overview.data.find(site => site.client_id === alpha.clientId)!.confirmed_amount_cents, firstAmount + nextAmount);
       assert.equal(overview.data.find(site => site.client_id === beta.clientId)!.confirmed_amount_cents, otherAmount);
-      assert.equal(overview.max_confirmed_amount_cents, Math.max(firstAmount + nextAmount, otherAmount));
+      assert.equal(overview.total_confirmed_amount_cents, firstAmount + nextAmount + otherAmount);
     }
     assert.equal(f.database.integrityCheck().ok, true);
   } finally { f.close(); }

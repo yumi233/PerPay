@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { WEB_ASSET_URLS } from "../src/http/web/assets.ts";
 import {
-  CHECKOUT_PAGE_ASSETS,
   checkoutApiPath,
   checkoutQrPath,
-  deriveCheckoutVisualState,
   renderCheckoutPage,
 } from "../src/http/web/checkout.ts";
-import { initialCheckoutState } from "../src/shared/checkout-view.ts";
+import { initialCheckoutState, parseCheckoutPayload } from "../src/shared/checkout-view.ts";
 import { alipayQrLaunchUrl } from "../src/shared/collection-code.ts";
 import type { PublicCheckoutProjection } from "../src/orders/model.ts";
 import { checkoutText, readCheckoutInitial } from "./checkout-view-fixture.ts";
@@ -71,10 +70,10 @@ describe("public checkout SSR", () => {
     assert.doesNotMatch(html, /<footer|金额需完全一致，付款后自动确认收款/);
     assert.match(checkoutText(html), /刷新页面/);
     assert.ok(
-      html.includes('href="' + CHECKOUT_PAGE_ASSETS.checkoutStylesheet + '"'),
+      html.includes('href="' + WEB_ASSET_URLS.checkoutStylesheet + '"'),
     );
     assert.ok(
-      html.includes('src="' + CHECKOUT_PAGE_ASSETS.checkoutScript + '"'),
+      html.includes('src="' + WEB_ASSET_URLS.checkoutScript + '"'),
     );
     assert.match(html, /<script type="module" src="\/assets\/checkout\//);
     assert.doesNotMatch(
@@ -193,7 +192,6 @@ describe("public checkout SSR", () => {
       qrImageUrl: "/qr.svg",
       initialError: null,
     });
-    assert.equal(deriveCheckoutVisualState(confirmed), "CONFIRMED");
     assert.equal(readCheckoutInitial(html).checkout?.refund.status, "PARTIAL");
     assert.match(checkoutText(html), /付款成功/);
     assert.match(checkoutText(html), /订单已有部分退款记录/);
@@ -434,5 +432,44 @@ describe("public checkout SSR", () => {
       },
     });
     assert.match(checkoutText(custom404), /该付款页已作废，请在原订单页重新发起。/);
+  });
+
+  it("defaults show_theme_toggle to false and suppresses stored theme override on SSR unless enabled", () => {
+    const parsed = parseCheckoutPayload({
+      data: {
+        display: { name: "PerPay", help_url: null, show_product_name: true },
+        merchant_order_no: "order-1",
+        requested_amount_cents: 100,
+        currency: "CNY",
+        product_name: "商品",
+        return_url: null,
+        payment_instructions: null,
+        checkout: { status: "OPEN", expires_at: new Date(Date.now() + 60_000).toISOString(), closed_at: null },
+        payment: { status: "UNPAID", basis: "NONE", received_amount_cents: null },
+        refund: { status: "NONE" },
+      },
+    });
+    assert.equal(parsed.display?.show_theme_toggle, false);
+
+    const hiddenToggleHtml = renderCheckoutPage({
+      checkoutToken: "pct1_theme_off",
+      checkout,
+      qrImageUrl: null,
+      initialError: null,
+    });
+    assert.match(hiddenToggleHtml, /<html lang="zh-CN"><head>/);
+    assert.match(hiddenToggleHtml, /<meta name="perpay-theme-toggle" content="false">/);
+
+    const visibleToggleHtml = renderCheckoutPage({
+      checkoutToken: "pct1_theme_on",
+      checkout: {
+        ...checkout,
+        display: { name: "PerPay", help_url: null, show_product_name: true, show_theme_toggle: true },
+      },
+      qrImageUrl: null,
+      initialError: null,
+    });
+    assert.match(visibleToggleHtml, /<html lang="zh-CN"><head>/);
+    assert.doesNotMatch(visibleToggleHtml, /perpay-theme-toggle/);
   });
 });

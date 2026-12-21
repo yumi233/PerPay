@@ -275,6 +275,12 @@ export class LedgerIngestScheduler {
 
   nextRunAt(): number | null { return this.#nextRunAt; }
 
+  /** Join the next scheduled result without accelerating the account cadence. */
+  waitForNextScan(): Promise<LedgerScanResult> {
+    if (!this.#started || this.#stopped) return Promise.reject(new Error("ledger scheduler is not running"));
+    return this.#waitForNextScan();
+  }
+
   /** Diagnostic scan deadline; a storage recovery timer is not a provider attempt. */
   nextScanAt(): number | null {
     if (!this.#started || this.#stopped || this.#current ||
@@ -474,7 +480,7 @@ export class LedgerIngestScheduler {
           Math.max(interval,
             (result.retryAfterSeconds ?? LedgerIngestScheduler.#nonRetryableDelayMilliseconds / 1_000) * 1_000),
         );
-      } else if (result?.errorCode === "pagination_variant" || result?.errorCode === "pagination_reconfirmation_required") {
+      } else if (result?.errorCode === "pagination_variant") {
         // The durable store already owns the bounded retry deadline for page confirmation.
         delay = Math.min(
           LedgerIngestScheduler.#maximumRetryDelayMilliseconds,

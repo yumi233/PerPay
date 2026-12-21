@@ -1,10 +1,16 @@
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { DEFAULT_BACKUP_INTERVAL_SECONDS } from "../settings/model.ts";
+import { fileIdentity } from "./catalog.ts";
+import { Worker } from "node:worker_threads";
+import type { verifyBackupRestoreReadiness } from "../database/maintenance.ts";
+import { LOCAL_BACKUP_NAME_PATTERN, parseBackupFilenameTimestamp } from "./repository.ts";
+import { isFileSystemError, sha256FileStream } from "../infrastructure/storage/fs.ts";
 import { lstat } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 
 import {
   inspectBackupHealth,
+  verifiedBackupIdentity,
+  readBackupStateForRestore,
   type BackupHealth,
 } from "./runner.ts";
 import { readBackupPolicy } from "./policy.ts";
@@ -19,7 +25,8 @@ const STREAM_HIGH_WATER_MARK_BYTES = 256 * 1_024;
 export interface AsyncBackupHealthConfig {
   readonly backupDirectory: string;
   readonly dataDirectory?: string | undefined;
-  readonly intervalMilliseconds: number;
+  readonly masterKey?: Uint8Array | undefined;
+  readonly intervalMilliseconds?: number | undefined;
   readonly keepCount?: number | undefined;
 }
 
@@ -38,13 +45,7 @@ export type AsyncBackupHealthProvider = (() => Promise<BackupHealth>) & {
   readonly stop: () => Promise<void>;
 };
 
-interface FileIdentity {
-  readonly device: bigint;
-  readonly inode: bigint;
-  readonly size: bigint;
-  readonly modifiedAtNanoseconds: bigint;
-  readonly changedAtNanoseconds: bigint;
-}
+type FileIdentity = string;
 
 interface CachedHealth {
   readonly value: BackupHealth;
@@ -55,6 +56,8 @@ interface CachedHealth {
 interface ContentVerification {
   readonly path: string;
   readonly expectedSha256: string;
+  readonly expectedSchemaVersion: number | null;
+  readonly expectedInstanceId: string | null;
   readonly identity: FileIdentity;
   readonly checkedAt: number;
   readonly valid: boolean;
@@ -68,11 +71,19 @@ interface InspectedHealth {
 interface ContentCheck {
   readonly path: string;
   readonly expectedSha256: string;
+  readonly expectedSchemaVersion: number | null;
+  readonly expectedInstanceId: string | null;
   readonly identity: FileIdentity;
   readonly promise: Promise<ContentVerification | null>;
 }
 
-type VerifyContent = (path: string, expectedSha256: string, before: FileIdentity) => Promise<ContentVerification | null>;
+type VerifyContent = (
+  path: string,
+  expectedSha256: string,
+  expectedSchemaVersion: number | null,
+  expectedInstanceId: string | null,
+  before: FileIdentity,
+) => Promise<ContentVerification | null>;
 
 /**
  * Creates the provider used by the HTTP status endpoint.
@@ -98,15 +109,46 @@ export function createAsyncBackupHealthProvider(
   let running = false;
   let generation = 0;
 
-  const verifyContent: VerifyContent = (path, expectedSha256, before) => {
-    if (contentCheck !== null && contentCheck.path === path &&
-      contentCheck.expectedSha256 === expectedSha256 && sameIdentity(contentCheck.identity, before)) {
+  const verifyRestoreReadiness =
+    config.masterKey !== undefined || config.dataDirectory !== undefined;
+
+  const verifyContent: VerifyContent = (
+    path,
+    expectedSha256,
+    expectedSchemaVersion,
+    expectedInstanceId,
+    before,
+  ) => {
+    if (
+      contentCheck !== null &&
+      contentCheck.path === path &&
+      contentCheck.expectedSha256 === expectedSha256 &&
+      contentCheck.expectedSchemaVersion === expectedSchemaVersion &&
+      contentCheck.expectedInstanceId === expectedInstanceId &&
+      contentCheck.identity === before
+    ) {
       return contentCheck.promise;
     }
-    const promise = hashBackupContent(path, expectedSha256, before, clock).finally(() => {
+    const promise = hashBackupContent(
+      path,
+      expectedSha256,
+      expectedSchemaVersion,
+      expectedInstanceId,
+      before,
+      clock,
+      verifyRestoreReadiness,
+      config.masterKey,
+    ).finally(() => {
       if (contentCheck?.promise === promise) contentCheck = null;
     });
-    contentCheck = { path, expectedSha256, identity: before, promise };
+    contentCheck = {
+      path,
+      expectedSha256,
+      expectedSchemaVersion,
+      expectedInstanceId,
+      identity: before,
+      promise,
+    };
     return promise;
   };
 
@@ -221,9 +263,17 @@ async function inspectAndVerify(
   verifyContent: VerifyContent,
   reuseUntilScheduledCheck: boolean,
 ): Promise<InspectedHealth> {
-  const policy = config.dataDirectory === undefined ? null : readBackupPolicy(config.dataDirectory);
+  let policy: ReturnType<typeof readBackupPolicy> | null = null;
+  if (config.dataDirectory !== undefined) {
+    try {
+      policy = readBackupPolicy(config.dataDirectory);
+    } catch {
+      policy = null;
+    }
+  }
   const metadata = inspectBackupHealth({
     ...config,
+    intervalMilliseconds: config.intervalMilliseconds ?? DEFAULT_BACKUP_INTERVAL_SECONDS * 1_000,
     ...(policy ?? {}),
   }, now);
   if (
@@ -241,6 +291,8 @@ async function inspectAndVerify(
     path,
     metadata.backup_size_bytes,
     metadata.backup_sha256,
+    metadata.schema_version,
+    metadata.instance_id,
     previousVerification,
     now,
     verifyContent,
@@ -248,7 +300,7 @@ async function inspectAndVerify(
   );
   return {
     health: verification?.valid
-      ? { ...metadata, content_verified_at: verification.checkedAt }
+      ? { ...metadata, content_verified_at: verification.checkedAt, [verifiedBackupIdentity]: verification.identity }
       : markUnavailable(metadata),
     verification,
   };
@@ -264,20 +316,29 @@ async function verifyBackupDigest(
   path: string,
   expectedSize: number,
   expectedSha256: string,
+  expectedSchemaVersion: number | null,
+  expectedInstanceId: string | null,
   previous: ContentVerification | null,
   now: number,
   verifyContent: VerifyContent,
   reuseUntilScheduledCheck: boolean,
 ): Promise<ContentVerification | null> {
   try {
-    const before = await inspectFile(path);
-    if (before.size !== BigInt(expectedSize)) return null;
-    if (previous !== null && previous.path === path && previous.expectedSha256 === expectedSha256 &&
-      sameIdentity(previous.identity, before) && now >= previous.checkedAt &&
-      (reuseUntilScheduledCheck || now - previous.checkedAt < BACKUP_CONTENT_VERIFICATION_INTERVAL_MILLISECONDS)) {
+    const before = await inspectFile(path, expectedSize);
+    if (
+      previous !== null &&
+      previous.path === path &&
+      previous.expectedSha256 === expectedSha256 &&
+      previous.expectedSchemaVersion === expectedSchemaVersion &&
+      previous.expectedInstanceId === expectedInstanceId &&
+      previous.identity === before &&
+      now >= previous.checkedAt &&
+      (reuseUntilScheduledCheck ||
+        now - previous.checkedAt < BACKUP_CONTENT_VERIFICATION_INTERVAL_MILLISECONDS)
+    ) {
       return previous;
     }
-    return await verifyContent(path, expectedSha256, before);
+    return await verifyContent(path, expectedSha256, expectedSchemaVersion, expectedInstanceId, before);
   } catch {
     return null;
   }
@@ -286,48 +347,100 @@ async function verifyBackupDigest(
 async function hashBackupContent(
   path: string,
   expectedSha256: string,
+  expectedSchemaVersion: number | null,
+  expectedInstanceId: string | null,
   before: FileIdentity,
   clock: () => number,
+  verifyRestoreReadiness: boolean,
+  masterKey: Uint8Array | undefined,
 ): Promise<ContentVerification | null> {
   try {
-    const hash = createHash("sha256");
-    const stream = createReadStream(path, { highWaterMark: STREAM_HIGH_WATER_MARK_BYTES });
-    for await (const chunk of stream) hash.update(chunk);
-    const digest = hash.digest("hex");
+    const digest = await sha256FileStream(path, { highWaterMark: STREAM_HIGH_WATER_MARK_BYTES });
+    let valid = digest === expectedSha256;
+    if (valid && verifyRestoreReadiness) {
+      try {
+        await verifyInWorker(path, {
+          now: clock(),
+          expectedSchemaVersion,
+          expectedInstanceId,
+          masterKey,
+        });
+      } catch {
+        valid = false;
+      }
+    }
     const after = await inspectFile(path);
-    if (!sameIdentity(before, after)) return null;
-    return { path, expectedSha256, identity: after, checkedAt: clock(), valid: digest === expectedSha256 };
+    if (before !== after) return null;
+    return {
+      path,
+      expectedSha256,
+      expectedSchemaVersion,
+      expectedInstanceId,
+      identity: after,
+      checkedAt: clock(),
+      valid,
+    };
   } catch {
     return null;
   }
 }
 
-async function inspectFile(path: string): Promise<FileIdentity> {
+function verifyInWorker(path: string, options: Parameters<typeof verifyBackupRestoreReadiness>[1]) {
+  return new Promise<void>((resolve, reject) => {
+    const source = import.meta.url.endsWith(".ts");
+    const worker = new Worker(new URL(source ? "./verification-worker.ts" : "./verification-worker.js", import.meta.url), {
+      workerData: { path, options },
+      execArgv: source ? ["--experimental-strip-types"] : [],
+    });
+    let verified = false;
+    worker.once("message", (result) => { verified = result === true; });
+    worker.once("error", reject);
+    worker.once("exit", (code) => {
+      if (code === 0 && verified) resolve();
+      else reject(new Error("备份内容核验未完成。"));
+    });
+  });
+}
+
+/** Online preflight. The exclusive restore checks the selected name and digest again. */
+export async function preflightRestore(
+  directory: string, name: string, digest: string, instanceId: string, masterKey: Uint8Array,
+  options: { rebuildState: boolean } = { rebuildState: false },
+): Promise<void> {
+  const path = safeBackupPath(directory, name);
+  const stamp = LOCAL_BACKUP_NAME_PATTERN.exec(name)?.[1];
+  const created = stamp && parseBackupFilenameTimestamp(stamp);
+  if (!path || !created || Date.parse(created) > Date.now()) throw new Error("备份文件名或时间无效。");
+  const state = readBackupStateForRestore(directory, options.rebuildState);
+  if (state?.instanceId && state.instanceId !== instanceId) {
+    throw new Error("备份目录与当前实例不匹配，已取消恢复。");
+  }
+  const before = await inspectFile(path);
+  const check = await hashBackupContent(path, digest, null, instanceId, before, Date.now, true, masterKey);
+  if (!check?.valid) throw new Error("恢复预检未通过，未暂停服务。请核对备份内容、版本、实例和部署主密钥。");
+}
+
+async function inspectFile(path: string, expectedSize?: number): Promise<FileIdentity> {
   const stat = await lstat(path, { bigint: true });
   if (
     stat.isSymbolicLink() ||
     !stat.isFile() ||
     stat.nlink !== 1n ||
     stat.size < 1n ||
+    (expectedSize !== undefined && stat.size !== BigInt(expectedSize)) ||
     (process.platform !== "win32" && (stat.mode & 0o077n) !== 0n)
   ) {
     throw new Error("backup must be a private ordinary file with one link");
   }
-  return Object.freeze({
-    device: stat.dev,
-    inode: stat.ino,
-    size: stat.size,
-    modifiedAtNanoseconds: stat.mtimeNs,
-    changedAtNanoseconds: stat.ctimeNs,
-  });
-}
-
-function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
-  return left.device === right.device &&
-    left.inode === right.inode &&
-    left.size === right.size &&
-    left.modifiedAtNanoseconds === right.modifiedAtNanoseconds &&
-    left.changedAtNanoseconds === right.changedAtNanoseconds;
+  for (const suffix of ["-wal", "-shm", "-journal"] as const) {
+    try {
+      await lstat(`${path}${suffix}`, { bigint: true });
+      throw new Error(`backup is not self-contained because ${suffix} exists`);
+    } catch (error) {
+      if (!isFileSystemError(error, "ENOENT")) throw error;
+    }
+  }
+  return fileIdentity(stat);
 }
 
 function markUnavailable(health: BackupHealth): BackupHealth {

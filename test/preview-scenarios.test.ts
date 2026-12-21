@@ -147,7 +147,6 @@ describe("complete local preview scenarios", () => {
         for (const range of [7, 30, 90]) {
           const analytics = await data<SystemAnalytics>("/api/admin/v1/system/analytics?range=" + range);
           ranges.set(range, analytics);
-          assert.equal(analytics.range_days, range);
           assert.equal(analytics.daily.length, range);
           assert.equal(new Set(analytics.daily.map(day => day.date)).size, range);
           assert.equal(analytics.daily.at(-1)?.date, chinaDate(preview.capturedAt));
@@ -156,9 +155,19 @@ describe("complete local preview scenarios", () => {
           assert.equal(analytics.daily.reduce((sum, day) => sum + day.confirmed_amount_cents, 0), analytics.confirmations.amount_cents);
           assert.equal(analytics.daily.reduce((sum, day) => sum + day.notifications_acknowledged, 0), analytics.notifications.acknowledged);
           assert.equal(analytics.daily.reduce((sum, day) => sum + day.notifications_failed, 0), analytics.notifications.failed);
-          const from = Date.parse(analytics.from), to = Date.parse(analytics.to);
-          const listed = orders.filter(order => Date.parse(order.created_at) >= from && Date.parse(order.created_at) < to);
+          const firstDate = analytics.daily[0]!.date;
+          const lastDate = analytics.daily.at(-1)!.date;
+          const listed = orders.filter(order => {
+            const d = chinaDate(order.created_at);
+            return d >= firstDate && d <= lastDate;
+          });
           assert.equal(listed.length, analytics.orders.created, "Trend order counts must describe real listed orders");
+          const confirmed = listed.filter(order => order.payment.status === "CONFIRMED");
+          assert.equal(confirmed.length, analytics.orders.confirmed);
+          assert.equal(
+            confirmed.reduce((sum, order) => sum + order.received_amount_cents!, 0),
+            analytics.orders.current_received_amount_cents,
+          );
         }
         const week = ranges.get(7)!, month = ranges.get(30)!, quarter = ranges.get(90)!;
         assert.deepEqual(week.daily, month.daily.slice(-7));
@@ -305,6 +314,7 @@ describe("complete local preview scenarios", () => {
         }
         const noNotification = details.find(order => order.notification.notify_url === null);
         assert.ok(noNotification, "Include an order with no callback configured");
+        assert.equal(noNotification.latest_notification, null);
         assert.deepEqual(await all<OrderWebhookDeliveryDetail>("/api/admin/v1/orders/" + noNotification.order_id + "/notifications/deliveries"), []);
         assert.ok(details.some(order => order.payment.status === "UNPAID" && order.reconciliation.matches.length === 0), "Unpaid orders must keep the genuine no-payment-evidence state");
       });
@@ -369,6 +379,9 @@ describe("complete local preview scenarios", () => {
         const unmaterialized = details.find(order => order.order_id === unmaterializedId)!;
         assert.equal(unmaterialized.payment.status, "CONFIRMED");
         assert.ok(unmaterialized.notification.notify_url);
+        assert.deepEqual(unmaterialized.latest_notification, {
+          event_type: "PAYMENT_CONFIRMED", status: "UNMATERIALIZED", completed_at: null,
+        });
         assert.deepEqual(await all<OrderWebhookDeliveryDetail>("/api/admin/v1/orders/" + unmaterializedId + "/notifications/deliveries"), [], "A configured callback awaiting materialization must retain the real empty state");
         const global = await all<WebhookDeliverySummary>("/api/admin/v1/webhooks/deliveries");
         for (const item of deliveries) assert.ok(global.some(row => row.delivery_id === item.delivery.delivery_id));

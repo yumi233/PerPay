@@ -28,19 +28,19 @@ describe("administrator operation HTTP contracts", () => {
   it("keeps refund declarations independent, versioned, idempotent and private to admin order views", async () => {
     await withHttpFixture(async (fixture) => {
       const auth = await login(fixture.app);
-      const { order } = fixture.createSettlement("admin-refund-mark", 999);
+      const { order, result } = fixture.createSettlement("admin-refund-mark", 999);
+      const reviewed = { order_version: order.version + 1, payment_match_id: result.paymentMatchId };
       const before = financialSnapshot(fixture);
-      const body = { operation_id: randomUUID(), version: 0, marked: true, note: "私有退款说明\n仅供管理员追溯" };
+      const body = { ...reviewed, operation_id: randomUUID(), version: 0, marked: true, note: "私有退款说明\n仅供管理员追溯" };
       const first = await okData<Record<string, any>>(await mark(fixture, auth, order.orderId, body));
       assert.equal(first.refund_mark.marked, true); assert.equal(first.refund_mark.version, 1);
       assert.equal(first.refund_mark.updated_by, "admin"); assert.equal(first.refund_mark.note, body.note);
       const replay = await okData(await mark(fixture, auth, order.orderId, body));
       assert.deepEqual(replay, first);
-      for (const path of ["/api/admin/v1/orders/" + order.orderId, "/api/admin/v1/orders/by-merchant-no/" + order.merchantOrderNo + "?api_client_id=default"]) {
-        const detail = await okData<Record<string, any>>(await fixture.app.request(path, { headers: { cookie: auth.cookie } }));
-        assert.deepEqual(detail.refund_mark, first.refund_mark); assert.equal(detail.refund_mark_history.length, 1);
-        assert.equal(detail.version, order.version + 1); assert.equal(detail.refund.status, "NONE");
-      }
+      const detail = await okData<Record<string, any>>(await fixture.app.request("/api/admin/v1/orders/" + order.orderId, { headers: { cookie: auth.cookie } }));
+      assert.deepEqual(detail.refund_mark, first.refund_mark); assert.equal(detail.refund_mark_history.length, 1);
+      assert.equal(detail.version, order.version + 1); assert.equal(detail.refund.status, "NONE");
+      assert.equal((await fixture.app.request("/api/admin/v1/orders/by-merchant-no/" + order.merchantOrderNo + "?api_client_id=default", { headers: { cookie: auth.cookie } })).status, 404);
       const list = await okData<Array<Record<string, any>>>(await fixture.app.request("/api/admin/v1/orders", { headers: { cookie: auth.cookie } }));
       assert.deepEqual(list[0]?.refund_mark, first.refund_mark);
       const event = fixture.database.read((connection) => connection.prepare("SELECT outbox_event_id FROM outbox_events WHERE aggregate_id = ?").get(order.orderId)) as { outbox_event_id: string };
@@ -59,7 +59,7 @@ describe("administrator operation HTTP contracts", () => {
       assert.equal(stale.status, 409); assert.equal(await responseErrorCode(stale), "refund_mark_version_conflict");
       const changed = await mark(fixture, auth, order.orderId, { ...body, note: "different" });
       assert.equal(changed.status, 409); assert.equal(await responseErrorCode(changed), "admin_operation_conflict");
-      const undoBody = { operation_id: randomUUID(), version: 1, marked: false };
+      const undoBody = { ...reviewed, operation_id: randomUUID(), version: 1, marked: false };
       const undo = await okData<Record<string, any>>(await mark(fixture, auth, order.orderId, undoBody));
       assert.equal(undo.refund_mark.marked, false); assert.equal(undo.refund_mark.version, 2);
       assert.deepEqual(await okData(await mark(fixture, auth, order.orderId, body)), first, "old retries must not reapply an old state");
@@ -73,18 +73,20 @@ describe("administrator operation HTTP contracts", () => {
   it("rejects unpaid marks, permits disputed receipts, validates notes, and serializes competing versions", async () => {
     await withHttpFixture(async (fixture) => {
       const auth = await login(fixture.app); const unpaid = fixture.createOrder("unpaid-mark", 100);
-      const denied = await mark(fixture, auth, unpaid.orderId, { operation_id: randomUUID(), version: 0, marked: true });
+      const denied = await mark(fixture, auth, unpaid.orderId, { operation_id: randomUUID(), version: 0, marked: true,
+        order_version: unpaid.version, payment_match_id: randomUUID() });
       assert.equal(denied.status, 409); assert.equal(await responseErrorCode(denied), "refund_mark_not_allowed");
       const settled = fixture.createSettlement("disputed-mark", 1999);
-      fixture.reconciliation.reverseSettlement({ financialOperationId: randomUUID(), paymentMatchId: settled.result.paymentMatchId, actorId: "admin", reason: "test disputed receipt" });
+      const reversed = fixture.reconciliation.reverseSettlement({ financialOperationId: randomUUID(), paymentMatchId: settled.result.paymentMatchId, actorId: "admin", reason: "test disputed receipt" });
+      const reviewed = { order_version: reversed.orderVersion, payment_match_id: settled.result.paymentMatchId };
       const before = financialSnapshot(fixture);
       for (const invalid of [{ note: "a".repeat(501) }, { note: "\u0000" }, { note: "\ud800" }, { marked: "true" }, { version: -1 }, { unknown: true }]) {
-        const response = await mark(fixture, auth, settled.order.orderId, { operation_id: randomUUID(), version: 0, marked: true, ...invalid });
+        const response = await mark(fixture, auth, settled.order.orderId, { ...reviewed, operation_id: randomUUID(), version: 0, marked: true, ...invalid });
         assert.equal(response.status, 422); assert.equal(await responseErrorCode(response), "validation_failed");
       }
-      const result = await okData<Record<string, any>>(await mark(fixture, auth, settled.order.orderId, { operation_id: randomUUID(), version: 0, marked: true, note: "🙂".repeat(500) }));
+      const result = await okData<Record<string, any>>(await mark(fixture, auth, settled.order.orderId, { ...reviewed, operation_id: randomUUID(), version: 0, marked: true, note: "🙂".repeat(500) }));
       assert.equal(result.refund_mark.note.length, 1000);
-      const concurrent = await Promise.all([false, true].map((marked) => mark(fixture, auth, settled.order.orderId, { operation_id: randomUUID(), version: 1, marked })));
+      const concurrent = await Promise.all([false, true].map((marked) => mark(fixture, auth, settled.order.orderId, { ...reviewed, operation_id: randomUUID(), version: 1, marked })));
       assert.deepEqual(concurrent.map((response) => response.status).sort(), [200, 409]);
       assert.equal(adminRefundMarkHistory(fixture.database, settled.order.orderId).length, 2);
       assert.deepEqual(financialSnapshot(fixture), before); assert.equal(fixture.database.integrityCheck().ok, true);
@@ -97,8 +99,8 @@ describe("administrator operation HTTP contracts", () => {
       const endpoints = [
         { method: "POST", path: "/api/admin/v1/work-items/actions/ignore-all", body: { operation_id: randomUUID(), type: "ALL" } },
         { method: "POST", path: "/api/admin/v1/work-items/FINANCIAL_EXCEPTION/" + randomUUID() + "/actions/restore", body: { operation_id: randomUUID() } },
-        { method: "PUT", path: "/api/admin/v1/orders/" + order.orderId + "/refund-mark", body: { operation_id: randomUUID(), version: 0, marked: true } },
-        { method: "POST", path: "/api/admin/v1/reconciliation/refunds", body: { financial_operation_id: randomUUID(), order_id: order.orderId, ledger_entry_id: randomUUID(), reason: "legacy client" } },
+        { method: "PUT", path: "/api/admin/v1/orders/" + order.orderId + "/refund-mark", body: { operation_id: randomUUID(), version: 0, marked: true,
+          order_version: order.version, payment_match_id: randomUUID() } },
       ];
       for (const endpoint of endpoints) {
         const headers = financialHeaders(auth);
@@ -130,8 +132,6 @@ describe("administrator operation HTTP contracts", () => {
       const runtime = await okData<Record<string, any>>(await fixture.app.request("/api/admin/v1/system/status", { headers: { cookie: auth.cookie } }));
       assert.equal(runtime.reconciliation.exceptions.open, 25);
       assert.deepEqual(runtime.work_items, { total: 0, financial_exceptions: 0, ledger_conflicts: 0, notification_failures: 0 });
-      const analytics = await okData<Record<string, any>>(await fixture.app.request("/api/admin/v1/system/analytics", { headers: { cookie: auth.cookie } }));
-      assert.equal(analytics.pending.exceptions, 25);
       const ignored = await fixture.app.request("/api/admin/v1/work-items?visibility=IGNORED&type=FINANCIAL_EXCEPTION&limit=2", { headers: { cookie: auth.cookie } });
       const ignoredBody = await ignored.json() as { data: Array<Record<string, any>>; page: { next_cursor: string } };
       assert.equal(ignoredBody.data.length, 2); assert.ok(ignoredBody.page.next_cursor);
@@ -172,8 +172,6 @@ describe("administrator operation HTTP contracts", () => {
       const summary = fixture.reconciliation.exceptionSummary(fixture.services.settings.instanceSnapshot().activeProviderAccountKey!);
       assert.equal(summary.open, 0); assert.equal(summary.resolved, 0); assert.equal(summary.total, 2);
       assert.equal(adminWorkItemPage(fixture.database, { type: "ALL", cursor: null, limit: 20 }).items.length, 0);
-      const analytics = await okData<Record<string, any>>(await fixture.app.request("/api/admin/v1/system/analytics", { headers: { cookie: auth.cookie } }));
-      assert.equal(analytics.pending.exceptions, 0);
       assert.equal(fixture.reconciliation.ledgerEntry(debit.ledgerEntryId)?.state, "UNALLOCATED");
       assert.equal(fixture.database.integrityCheck().ok, true);
     });

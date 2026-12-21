@@ -1,11 +1,6 @@
-import { createHash } from "node:crypto";
 import {
-  closeSync,
   existsSync,
-  fsyncSync,
   lstatSync,
-  openSync,
-  readSync,
   readdirSync,
   rmSync,
   unlinkSync,
@@ -13,13 +8,20 @@ import {
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
+import {
+  isFileSystemError,
+  removeSqliteSidecars,
+  sha256FileSync as sha256File,
+  syncDirectory,
+  syncFile,
+} from "../infrastructure/storage/fs.ts";
+
 import type { BackupConfig } from "./config.ts";
 import {
   createOperationalBackup,
   restoreOperationalBackup,
   type RestoreOperationalBackupResult,
 } from "../database/maintenance.ts";
-import { syncDirectory } from "../database/maintenance-lock.ts";
 import { assertDatabaseIntegrity } from "../database/database.ts";
 import { openIntegrityDatabase } from "../database/connection.ts";
 import {
@@ -29,6 +31,8 @@ import {
 } from "../infrastructure/storage/permissions.ts";
 import { DATABASE_COMPATIBILITY } from "../version.ts";
 
+const UNINITIALIZED_BACKUP = "selected backup has no administrator";
+class LegacyBackupError extends Error {}
 const MAXIMUM_BACKUPS = 4_096;
 const MAXIMUM_ARTIFACT_ERROR_LENGTH = 256;
 const SQLITE_TIMEOUT_MILLISECONDS = 5_000;
@@ -100,8 +104,7 @@ export const RESTORE_SAFETY_BACKUP_SUFFIX = ".restore-safety";
 export function preserveRestoreSafetyBackup(backupDirectory: string, backupName: string): void {
   const path = `${resolveBackupPath(backupDirectory, backupName)}${RESTORE_SAFETY_BACKUP_SUFFIX}`;
   writeFileSync(path, "Restore safety backup\n", { flag: "wx", mode: 0o600 });
-  const handle = openSync(path, "r+");
-  try { fsyncSync(handle); } finally { closeSync(handle); }
+  syncFile(path);
   syncDirectory(resolve(backupDirectory));
 }
 
@@ -128,19 +131,34 @@ export async function createLocalBackup(
   const path = resolveBackupPath(config.backupDirectory, created.name);
   try {
     options.signal?.throwIfAborted();
-    const inspected = inspectLocalBackup(config.backupDirectory, created.name, now);
-    if (inspected.sha256 !== created.sha256) {
-      throw new Error("published backup SHA-256 differs from the online backup result");
+    if (
+      created.schemaVersion < DATABASE_COMPATIBILITY.minimum ||
+      created.schemaVersion > DATABASE_COMPATIBILITY.maximum
+    ) {
+      throw new Error("backup schema version is not supported by this application release");
     }
-    if (inspected.schemaVersion !== created.schemaVersion) {
-      throw new Error("published backup schema differs from the online backup result");
+    if (created.instanceId === null || !INSTANCE_ID_PATTERN.test(created.instanceId)) {
+      throw new Error("backup application instance identity is missing or invalid");
     }
     if (
       options.expectedInstanceId !== undefined &&
-      inspected.instanceId !== options.expectedInstanceId
+      created.instanceId !== options.expectedInstanceId
     ) {
       throw new Error("application instance identity changed");
     }
+    const createdTimestampMatch = LOCAL_BACKUP_NAME_PATTERN.exec(created.name);
+    if (!createdTimestampMatch?.[1]) {
+      throw new Error("published backup name is invalid");
+    }
+    const inspected: LocalBackup = Object.freeze({
+      name: created.name,
+      path,
+      createdAt: new Date(parseFilenameTimestamp(createdTimestampMatch[1])).toISOString(),
+      schemaVersion: created.schemaVersion,
+      instanceId: created.instanceId,
+      sizeBytes: created.sizeBytes,
+      sha256: created.sha256,
+    });
     options.signal?.throwIfAborted();
     keep = true;
     return inspected;
@@ -181,16 +199,16 @@ export function listLocalBackupArtifacts(
   const references = listLocalBackupReferences(directory, clock, true);
   return Object.freeze(references.map((reference) => {
     try {
-      const backup = inspectLocalBackup(directory, reference.name, clock);
+      const { backup, initialized } = inspectLocalBackupWithIdentity(directory, reference.name, clock);
       return Object.freeze({
         name: backup.name,
         createdAt: backup.createdAt,
-        status: "verified" as const,
+        status: initialized ? "verified" as const : "invalid" as const,
         sha256: backup.sha256,
         sizeBytes: backup.sizeBytes,
         schemaVersion: backup.schemaVersion,
         instanceId: backup.instanceId,
-        error: null,
+        error: initialized ? null : UNINITIALIZED_BACKUP,
       });
     } catch (error) {
       let sha256: string | null = null;
@@ -264,7 +282,7 @@ export function deleteLocalBackupArtifact(
   }
   assertNoSqliteSidecars(path);
   assertFileIdentity(path, identity, "backup artifact");
-  const createdAt = backupCreatedAt(backupName);
+  const createdAt = backupCreatedAtOrRaw(backupName);
   unlinkSync(path);
   rmSync(`${path}${RESTORE_SAFETY_BACKUP_SUFFIX}`, { force: true });
   syncDirectory(directory);
@@ -283,7 +301,7 @@ export function deleteLocalBackupArtifact(
 function listLocalBackupReferences(
   backupDirectory: string,
   now: number,
-  allowFutureTimestamp = false,
+  allowInvalidTimestamp = false,
 ): readonly LocalBackupReference[] {
   const directory = ensureBackupDirectory(backupDirectory);
   const names = readdirSync(directory)
@@ -296,8 +314,12 @@ function listLocalBackupReferences(
     if (match === null || match[1] === undefined || basename(name) !== name) {
       throw new TypeError("backup name is invalid");
     }
+    if (allowInvalidTimestamp) {
+      const canonical = parseBackupFilenameTimestamp(match[1]);
+      return Object.freeze({ name, createdAt: canonical ?? match[1] });
+    }
     const createdAt = parseFilenameTimestamp(match[1]);
-    if (!allowFutureTimestamp && createdAt > now) {
+    if (createdAt > now) {
       throw new Error("backup timestamp is ahead of the current clock");
     }
     return Object.freeze({ name, createdAt: new Date(createdAt).toISOString() });
@@ -346,6 +368,7 @@ export function pruneLocalBackups(
     identity: FileIdentity;
   }>> = [];
   const blocked: LocalBackupReference[] = [];
+  let legacyCount = 0;
   for (const reference of backups) {
     try {
       const inspected = inspectLocalBackupWithIdentity(directory, reference.name, clock);
@@ -365,7 +388,12 @@ export function pruneLocalBackups(
         continue;
       }
       verified.push(inspected);
-    } catch {
+    } catch (error) {
+      if (error instanceof LegacyBackupError && reference.name !== protectedBackupName) {
+        // Keep old archives outside the current retention quota.
+        legacyCount++;
+        continue;
+      }
       // Unknown, damaged, or concurrently changing files are preserved for an
       // explicit name-and-digest cleanup operation. They must not prevent a
       // newly verified recovery point from being published.
@@ -397,13 +425,6 @@ export function pruneLocalBackups(
   }));
 
   for (const entry of verifiedForDeletion) {
-    assertFileIdentity(
-      resolveBackupPath(directory, entry.backup.name),
-      entry.identity,
-      "backup",
-    );
-  }
-  for (const entry of verifiedForDeletion) {
     const path = resolveBackupPath(directory, entry.backup.name);
     assertFileIdentity(path, entry.identity, "backup");
     unlinkSync(path);
@@ -413,7 +434,7 @@ export function pruneLocalBackups(
     kept: Object.freeze(kept),
     deleted: Object.freeze(verifiedForDeletion.map((entry) => entry.backup)),
     blocked: Object.freeze(blocked),
-    retainedCount: kept.length + blocked.length,
+    retainedCount: kept.length + blocked.length + legacyCount,
   });
 }
 
@@ -424,7 +445,10 @@ export function restoreLocalBackup(
   expectedInstanceId?: string,
   now: number = Date.now(),
   quarantineUnreadableCurrent: boolean = false,
-  options: { readonly preserveCurrentDatabase?: boolean | undefined } = {},
+  options: {
+    readonly preserveCurrentDatabase?: boolean | undefined;
+    readonly onBeforePublish?: (() => void) | undefined;
+  } = {},
 ): RestoreOperationalBackupResult {
   if (!SHA256_PATTERN.test(expectedSha256)) {
     throw new TypeError("expected backup SHA-256 must be 64 lowercase hexadecimal characters");
@@ -433,7 +457,7 @@ export function restoreLocalBackup(
     throw new TypeError("expected application instance ID is invalid");
   }
   const clock = inspectClock(now);
-  const backup = inspectLocalBackup(config.backupDirectory, backupName, clock);
+  const { backup, initialized } = inspectLocalBackupWithIdentity(config.backupDirectory, backupName, clock);
   if (backup.sha256 !== expectedSha256) {
     throw new Error("backup SHA-256 does not match the expected value");
   }
@@ -443,6 +467,8 @@ export function restoreLocalBackup(
   if (config.masterKey === undefined) {
     throw new Error("deployment master key is required to restore a backup");
   }
+  // Recheck the actual file even for a direct CLI restore with no prior preflight.
+  if (!initialized) throw new Error(UNINITIALIZED_BACKUP);
   // Compatibility is checked before replacement; application startup owns any
   // migration of a compatible older backup.
   return restoreOperationalBackup({
@@ -453,6 +479,7 @@ export function restoreLocalBackup(
     confirmReplaceCurrentDatabase: true,
     quarantineUnreadableCurrent,
     preserveCurrentDatabase: options.preserveCurrentDatabase,
+    onBeforePublish: options.onBeforePublish,
     masterKey: config.masterKey,
     now: clock,
   });
@@ -498,9 +525,13 @@ export function recoverInterruptedBackupFiles(backupDirectory: string): readonly
 }
 
 export function hasInterruptedBackupFiles(backupDirectory: string): boolean {
-  const directory = ensureBackupDirectory(backupDirectory);
-  return readdirSync(directory).some((name) =>
-    TEMPORARY_BACKUP_PATTERN.test(name) || TEMPORARY_STATE_PATTERN.test(name));
+  try {
+    return readdirSync(resolve(backupDirectory)).some((name) =>
+      TEMPORARY_BACKUP_PATTERN.test(name) || TEMPORARY_STATE_PATTERN.test(name));
+  } catch (error) {
+    if (isFileSystemError(error, "ENOENT")) return false;
+    throw error;
+  }
 }
 
 export function hasPublishedBackupFiles(backupDirectory: string): boolean {
@@ -520,7 +551,7 @@ function inspectLocalBackupWithIdentity(
   backupDirectory: string,
   backupName: string,
   now: number = Date.now(),
-): Readonly<{ backup: LocalBackup; identity: FileIdentity }> {
+): Readonly<{ backup: LocalBackup; identity: FileIdentity; initialized: boolean }> {
   const clock = inspectClock(now);
   const directory = ensureBackupDirectory(backupDirectory);
   const parsed = LOCAL_BACKUP_NAME_PATTERN.exec(backupName);
@@ -542,6 +573,7 @@ function inspectLocalBackupWithIdentity(
   });
   let schemaVersion: number;
   let instanceId: string;
+  let initialized: boolean;
   try {
     const journal = database.prepare("PRAGMA journal_mode").get() as
       | { journal_mode: string }
@@ -549,7 +581,25 @@ function inspectLocalBackupWithIdentity(
     if (journal?.journal_mode.toLowerCase() !== "delete") {
       throw new Error("backup must use self-contained DELETE journal mode");
     }
-    assertDatabaseIntegrity(database, "backup failed application integrity checks");
+    const quick = database.prepare("PRAGMA quick_check").get() as { quick_check: string } | undefined;
+    if (
+      quick?.quick_check === "ok" &&
+      database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get() !== undefined
+    ) {
+      const quickSchema = database.prepare("SELECT max(version) AS version FROM schema_migrations").get() as
+        | { version: bigint | number | null }
+        | undefined;
+      const version = Number(quickSchema?.version ?? Number.NaN);
+      if (Number.isSafeInteger(version) && version >= 1 && version < DATABASE_COMPATIBILITY.minimum) {
+        throw new LegacyBackupError(
+          `backup schema ${version} is outside application compatibility ` +
+          `${DATABASE_COMPATIBILITY.minimum}-${DATABASE_COMPATIBILITY.maximum}`,
+        );
+      }
+    }
+    assertDatabaseIntegrity(database, "backup failed application integrity checks", {
+      allowRecoverableAdminAccess: true,
+    });
     const schema = database.prepare("SELECT max(version) AS version FROM schema_migrations").get() as
       | { version: bigint | number | null }
       | undefined;
@@ -570,6 +620,7 @@ function inspectLocalBackupWithIdentity(
     if (!INSTANCE_ID_PATTERN.test(instanceId)) {
       throw new Error("backup application instance ID is invalid");
     }
+    initialized = database.prepare("SELECT 1 FROM admin_identity WHERE singleton_key = 1").get() !== undefined;
     const lease = database.prepare("SELECT COUNT(*) AS count FROM app_lease").get() as
       | { count: bigint | number }
       | undefined;
@@ -587,6 +638,7 @@ function inspectLocalBackupWithIdentity(
   }
   return Object.freeze({
     identity,
+    initialized,
     backup: Object.freeze({
       name: backupName,
       sha256,
@@ -638,55 +690,43 @@ function assertFileIdentity(path: string, expected: FileIdentity, label: string)
   }
 }
 
-function sha256File(path: string): string {
-  const hash = createHash("sha256");
-  const handle = openSync(path, "r");
-  const buffer = Buffer.allocUnsafe(64 * 1024);
-  try {
-    for (;;) {
-      const bytes = readSync(handle, buffer, 0, buffer.byteLength, null);
-      if (bytes === 0) break;
-      hash.update(buffer.subarray(0, bytes));
-    }
-  } finally {
-    closeSync(handle);
-  }
-  return hash.digest("hex");
-}
-
 function assertNoSqliteSidecars(path: string): void {
   for (const sidecar of [`${path}-wal`, `${path}-shm`, `${path}-journal`]) {
-    if (existsSync(sidecar)) throw new Error("backup is not a self-contained SQLite database");
+    try {
+      lstatSync(sidecar);
+    } catch (error) {
+      if (isFileSystemError(error, "ENOENT")) continue;
+      throw error;
+    }
+    throw new Error("backup is not a self-contained SQLite database");
   }
 }
 
-function removeSqliteSidecars(path: string): void {
-  rmSync(`${path}-wal`, { force: true });
-  rmSync(`${path}-shm`, { force: true });
-  rmSync(`${path}-journal`, { force: true });
-}
-
-function parseFilenameTimestamp(value: string): number {
+export function parseBackupFilenameTimestamp(value: string): string | null {
   const iso = value.replace(
     /T(\d{2})-(\d{2})-(\d{2})\.(\d{3})Z$/u,
     "T$1:$2:$3.$4Z",
   );
   const timestamp = Date.parse(iso);
-  if (!Number.isSafeInteger(timestamp) || timestamp < 0) {
-    throw new Error("backup timestamp is invalid");
-  }
-  if (new Date(timestamp).toISOString().replaceAll(":", "-") !== value) {
-    throw new Error("backup timestamp is not canonical");
-  }
-  return timestamp;
+  if (!Number.isSafeInteger(timestamp) || timestamp < 0) return null;
+  const canonical = new Date(timestamp).toISOString();
+  return canonical.replaceAll(":", "-") === value ? canonical : null;
 }
 
-function backupCreatedAt(name: string): string {
+function parseFilenameTimestamp(value: string): number {
+  const canonical = parseBackupFilenameTimestamp(value);
+  if (canonical === null) {
+    throw new Error("backup timestamp is invalid");
+  }
+  return Date.parse(canonical);
+}
+
+function backupCreatedAtOrRaw(name: string): string {
   const match = LOCAL_BACKUP_NAME_PATTERN.exec(name);
   if (match === null || match[1] === undefined) {
     throw new TypeError("backup name is invalid");
   }
-  return new Date(parseFilenameTimestamp(match[1])).toISOString();
+  return parseBackupFilenameTimestamp(match[1]) ?? match[1];
 }
 
 function formatArtifactError(error: unknown): string {
@@ -698,8 +738,13 @@ function compareBackupsNewestFirst(
   left: LocalBackupReference,
   right: LocalBackupReference,
 ): number {
-  return Date.parse(right.createdAt) - Date.parse(left.createdAt) ||
-    compareCodeUnits(right.name, left.name);
+  const leftMs = Date.parse(left.createdAt);
+  const rightMs = Date.parse(right.createdAt);
+  const leftValid = Number.isFinite(leftMs);
+  const rightValid = Number.isFinite(rightMs);
+  if (leftValid && rightValid && rightMs !== leftMs) return rightMs - leftMs;
+  if (leftValid !== rightValid) return leftValid ? -1 : 1;
+  return compareCodeUnits(right.name, left.name);
 }
 
 function compareCodeUnits(left: string, right: string): number {

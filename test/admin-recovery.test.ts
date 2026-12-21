@@ -15,6 +15,7 @@ import { disableAdministratorAllowlist } from "../src/identity/allowlist-recover
 import { createOrderRequestSchema } from "../src/orders/model.ts";
 import { RuntimeSettingsStore } from "../src/settings/index.ts";
 import { createConfiguredHttpServices, HTTP_TEST_ADMIN_PASSWORD } from "./http-fixture.ts";
+import { createV1Database } from "./v1-schema-fixture.ts";
 
 const openDatabases = new Map<string, AppDatabase>();
 function temp(context: TestContext) {
@@ -71,7 +72,7 @@ describe("offline administrator recovery", () => {
       assert.equal(storedContext.user_agent, null);
       assert.equal(storedContext.site_id, null);
       assert.equal(audit.context_json.includes("新密码甲乙丙"), false);
-      identity.store.read((transaction) => transaction.assertAuditChain());
+      assert.equal(reopened.integrityCheck().ok, true);
     } finally { reopened.close(); }
   });
 
@@ -184,5 +185,21 @@ describe("offline administrator recovery", () => {
     }
     const result = invoke(["--confirm-reset-admin-password", "--password-stdin"], secret + "\n");
     assert.equal(result.status, 0, result.stderr); assert.match(result.stdout, /已重设/); assert.equal((result.stdout + result.stderr).includes(secret), false);
+  });
+
+  it("refuses pre-latest databases cleanly before attempting offline recovery audit writes", async (context) => {
+    const directory = temp(context);
+    const dbPath = join(directory, "perpay.sqlite3");
+    const legacy = createV1Database(dbPath, { schemaVersion: 52 });
+    legacy.owner.close();
+    await assert.rejects(
+      recoverAdministratorPassword({ dataDirectory: directory, password: "new-password-123", confirmed: true }),
+      (error: unknown) => {
+        assert.ok(error instanceof AdminRecoveryError);
+        assert.match(error.message, /v52/);
+        assert.match(error.message, /v54/);
+        return true;
+      },
+    );
   });
 });

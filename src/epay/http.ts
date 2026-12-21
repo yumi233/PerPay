@@ -77,7 +77,11 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
   const epay = dependencies.settings?.epayStore();
   if (!epay) return;
   const now = dependencies.clock ?? Date.now;
-  const siteId = (context: Context<AppEnvironment>) => siteClientIdSchema.parse(context.req.param("clientId"));
+  const siteId = (context: Context<AppEnvironment>) => {
+    const parsed = siteClientIdSchema.safeParse(context.req.param("clientId"));
+    if (!parsed.success) throw new SiteError("site_not_found", "业务网站不存在。");
+    return parsed.data;
+  };
   app.get("/api/admin/v1/sites/:clientId/epay", options.adminSession, context =>
     context.json({ data: serializeEpay(epay.get(siteId(context)), dependencies.config.publicOrigin) }));
   app.put("/api/admin/v1/sites/:clientId/epay", options.adminSession, options.financialWrite, async context => {
@@ -119,26 +123,42 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
         returnUrl = prepareReturnUrl(body.return_url, site.configuration.return_origin);
       } catch { throw new SettingsFieldError("return_url", "返回地址须符合已保存的 HTTPS 来源。"); }
       validateExportCallback(returnUrl, body.protocol, "return_url");
+      if (body.protocol !== "native" && new URL(notifyUrl).pathname === new URL(returnUrl).pathname) {
+        throw new SettingsFieldError("return_url", "易支付示例的通知与回跳须使用不同路径，请修改回跳地址或留空。");
+      }
     }
     const snapshot = epay.exportConfiguration(id, {
       protocol: body.protocol, siteRevision: body.site_revision, epayRevision: body.epay_revision,
     }, options.audit(context), now());
     const origin = dependencies.config.publicOrigin;
-    const values: Record<string, string> = {
-      PAYMENT_PROTOCOL: body.protocol, DEMO_NOTIFY_URL: notifyUrl,
-      DEMO_RETURN_URL: returnUrl, DEMO_PORT: "3001",
-      DEMO_DATA_DIR: `./data/${id}-${body.protocol}`,
-    };
+    const primary: Record<string, string> = {};
     if (body.protocol === "native") {
-      Object.assign(values, { PERPAY_URL: origin, PERPAY_CLIENT_ID: snapshot.site.apiClientId,
-        PERPAY_API_SECRET: snapshot.apiSecret!, PERPAY_WEBHOOK_SECRET: snapshot.webhookSecret! });
+      Object.assign(primary, {
+        PERPAY_URL: origin,
+        PERPAY_CLIENT_ID: snapshot.site.apiClientId,
+        PERPAY_API_SECRET: snapshot.apiSecret!,
+        PERPAY_WEBHOOK_SECRET: snapshot.webhookSecret!,
+        ...(snapshot.site.webhookKeyId ? { PERPAY_WEBHOOK_KEY_ID: snapshot.site.webhookKeyId } : {}),
+      });
     } else {
-      Object.assign(values, { EPAY_URL: `${origin.replace(/\/$/, "")}/`, EPAY_PID: snapshot.configuration.pid });
-      if (body.protocol === "epay_v1") values.EPAY_V1_KEY = snapshot.credentials!.v1Key!;
-      else Object.assign(values, { EPAY_MERCHANT_PRIVATE_KEY: singleLineKey(snapshot.credentials!.merchantPrivateKey!),
+      Object.assign(primary, { EPAY_URL: `${origin.replace(/\/$/, "")}/`, EPAY_PID: snapshot.configuration.pid });
+      if (body.protocol === "epay_v1") primary.EPAY_V1_KEY = snapshot.credentials!.v1Key!;
+      else Object.assign(primary, { EPAY_MERCHANT_PRIVATE_KEY: singleLineKey(snapshot.credentials!.merchantPrivateKey!),
         EPAY_PLATFORM_PUBLIC_KEY: singleLineKey(snapshot.credentials!.platformPublicKey!) });
     }
-    const content = Object.entries(values).map(([name, value]) => `${name}=${JSON.stringify(value)}`).join("\n") + "\n";
+    const demoValues: Record<string, string> = {
+      PAYMENT_PROTOCOL: body.protocol, DEMO_NOTIFY_URL: notifyUrl,
+      DEMO_RETURN_URL: returnUrl, DEMO_PORT: "6196",
+      DEMO_DATA_DIR: `./data/${id}-${body.protocol}`,
+    };
+    const formatBlock = (entries: Record<string, string>) =>
+      Object.entries(entries).map(([name, value]) => `${name}=${JSON.stringify(value)}`);
+    const content = [
+      ...formatBlock(primary),
+      "",
+      "# 以下为官方 Node.js 联调示例（examples/node-client）专用变量，接入自有后端可忽略",
+      ...formatBlock(demoValues),
+    ].join("\n") + "\n";
     context.header("content-disposition", `attachment; filename="perpay-${id}-${body.protocol}.env"`);
     return context.text(content);
   });
@@ -244,8 +264,7 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
   app.get("/api/public/v1/checkouts/:token/return", context => {
     options.rateLimit(context);
     const token = context.req.param("token");
-    dependencies.orders.publicCheckout(token);
-    const metadata = epay.order(dependencies.orders.publicCheckoutOrderId(token));
+    const metadata = epay.order(dependencies.orders.publicCheckoutContext(token).orderId);
     if (!metadata?.returnUrl) return context.notFound();
     const credentials = epay.credentialsForSite(metadata.siteId);
     if (!credentials) return context.notFound();

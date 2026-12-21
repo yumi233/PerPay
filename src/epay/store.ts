@@ -48,7 +48,7 @@ interface NativeSecretRow {
   nonce: Uint8Array; ciphertext: Uint8Array; authentication_tag: Uint8Array;
 }
 
-export type EpayErrorCode = "epay_revision_conflict" | "epay_secret_missing" | "epay_not_configured" | "epay_order_conflict";
+export type EpayErrorCode = "epay_revision_conflict" | "epay_secret_missing" | "epay_not_configured";
 export class EpayError extends Error {
   readonly code: EpayErrorCode;
   constructor(code: EpayErrorCode, message: string) {
@@ -190,7 +190,9 @@ export class EpayStore {
       const site = requiredSite(connection, siteId);
       if (site.revision !== input.siteRevision) throw new SiteError("site_revision_conflict", "网站配置已变更，请刷新后重新下载。");
       const current = requiredConfiguration(connection, siteId);
-      checkRevision(current, input.epayRevision);
+      if (input.protocol !== "native") {
+        checkRevision(current, input.epayRevision);
+      }
       const configuration = snapshot(connection, site);
       let apiSecret: string | null = null;
       let webhookSecret: string | null = null;

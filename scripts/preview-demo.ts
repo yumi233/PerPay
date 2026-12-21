@@ -23,8 +23,8 @@ import { assessWebhookAck } from "../src/notifications/model.ts";
 import { createApp, type AppDependencies } from "../src/http/app.ts";
 import { SettingsError } from "../src/settings/store.ts";
 import { systemAnalytics } from "../src/http/system-analytics.ts";
-import { renderCollectionCodeSvg } from "../src/http/web/collection-code.ts";
-import { OfficialUpdateChecker, UpdateCheckUnavailable } from "../src/update/checker.ts";
+import { CollectionCodeSvgCache } from "../src/http/web/collection-code.ts";
+import { OfficialUpdateChecker } from "../src/update/checker.ts";
 import { ActivityRecorder } from "../src/audit/activity.ts";
 import { createAsyncBackupHealthProvider } from "../src/backup/health.ts";
 import { createApplicationHost } from "../src/maintenance/host.ts";
@@ -322,8 +322,13 @@ export async function createPreviewDemo(options: { port?: number; now?: number; 
     lifecycle.pausedSiteHistory = create(4, "paid", true, "ACKNOWLEDGED", {
       site: pausedSite, productName: "字体素材月度授权",
     }).orderId;
-    sites.update(pausedSite.clientId, { revision: pausedSite.revision,
-      configuration: { ...pausedSite.configuration, accepting_orders: false } }, audit, now);
+    const demoAdminUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+    const pausedSiteScope = createAuditContext({ actorType: "ADMIN", actorId: audit.actorId, sourceAddress: "203.0.113.16", userAgent: demoAdminUa });
+    const pausedSiteUpdatedAt = now;
+    runWithAuditContext(pausedSiteScope, () => {
+      sites.update(pausedSite.clientId, { revision: pausedSite.revision,
+        configuration: { ...pausedSite.configuration, accepting_orders: false } }, audit, now);
+    });
     advanceTo(midnight - 8 * DAY + 14 * HOUR);
     lifecycle.notificationsDisabled = create(5, "paid", false, "ACKNOWLEDGED", {
       site: noNotificationSite, productName: "知识管理手册 · 电子书合辑",
@@ -355,9 +360,13 @@ export async function createPreviewDemo(options: { port?: number; now?: number; 
       .find(item => item.paymentMatch.status === "SETTLED")?.paymentMatch;
     assert.ok(disputedMatch);
     now += 1000;
-    reconciliation.reverseSettlement({ financialOperationId: randomUUID(), expectedClientId: disputed.apiClientId,
-      paymentMatchId: disputedMatch.paymentMatchId, actorId: audit.actorId,
-      reason: previewDescription("付款凭证与订单归属不一致，先撤销原收款关联，待核对付款人后重新确认。"), now });
+    const reverseScope = createAuditContext({ actorType: "ADMIN", actorId: audit.actorId, sourceAddress: "203.0.113.16", userAgent: demoAdminUa });
+    const reverseAt = now;
+    runWithAuditContext(reverseScope, () => {
+      reconciliation.reverseSettlement({ financialOperationId: randomUUID(), expectedClientId: disputed.apiClientId,
+        paymentMatchId: disputedMatch.paymentMatchId, actorId: audit.actorId,
+        reason: previewDescription("付款凭证与订单归属不一致，先撤销原收款关联，待核对付款人后重新确认。"), now });
+    });
     while (deliver(disputed.apiClientId)) now += 250;
     lifecycle.disputed = disputed.orderId;
     setNow(capturedAt - 10 * MINUTE);
@@ -419,8 +428,29 @@ export async function createPreviewDemo(options: { port?: number; now?: number; 
       sourceAddress: "198.51.100.28", userAgent: "PerPayDemo/1.0 curl/8.12.0", httpMethod: "GET", route: "/api/public/v1/checkouts/:token",
       httpStatus: 404, durationMs: 4, occurredAt: capturedAt - 4 * MINUTE, details: { error_code: "checkout_not_found" } });
     activity.record({ action: "http.request", sourceType: "HTTP", actorType: "ADMIN", actorId: "admin",
+      activityId: pausedSiteScope.activityId, siteId: pausedSite.clientId, siteName: pausedSite.configuration.name,
+      subjectType: "website", subjectId: pausedSite.clientId,
+      sourceAddress: "203.0.113.16", userAgent: demoAdminUa,
+      httpMethod: "PUT", route: "/api/admin/v1/sites/:clientId", httpStatus: 200, durationMs: 14, occurredAt: pausedSiteUpdatedAt,
+      coreEventIds: pausedSiteScope.coreEventIds });
+    activity.record({ action: "http.request", sourceType: "HTTP", actorType: "ADMIN", actorId: "admin",
+      activityId: reverseScope.activityId, siteId: disputed.apiClientId, siteName: demoSites[0]!.configuration.name,
+      subjectType: "payment_match", subjectId: disputedMatch.paymentMatchId,
+      sourceAddress: "203.0.113.16", userAgent: demoAdminUa,
+      httpMethod: "POST", route: "/api/admin/v1/reconciliation/matches/:paymentMatchId/reverse", httpStatus: 200, durationMs: 19, occurredAt: reverseAt,
+      coreEventIds: reverseScope.coreEventIds });
+    const scanScope = createAuditContext({ actorType: "ADMIN", actorId: "admin", sourceAddress: "203.0.113.16",
+      userAgent: "PerPayDemo/1.0 Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0" });
+    runWithAuditContext(scanScope, () => {
+      db.write(connection => appendAuditEvent(connection, { actorType: "ADMIN", actorId: "admin",
+        action: "ledger.manual_scan_requested", outcome: "SUCCESS", occurredAt: capturedAt - 2 * MINUTE - 1000,
+        subjectType: "provider_account", subjectId: providerAccountKey, details: { reason: "documentation_preview", status: "ACCEPTED" } }));
+    });
+    activity.record({ action: "http.request", sourceType: "HTTP", actorType: "ADMIN", actorId: "admin",
+      activityId: scanScope.activityId, subjectType: "provider_account", subjectId: providerAccountKey,
       sourceAddress: "203.0.113.16", userAgent: "PerPayDemo/1.0 Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0",
-      httpMethod: "POST", route: "/api/admin/v1/system/ledger/scan", httpStatus: 202, durationMs: 8, occurredAt: capturedAt - 2 * MINUTE - 1000 });
+      httpMethod: "POST", route: "/api/admin/v1/system/ledger/scan", httpStatus: 202, durationMs: 8, occurredAt: capturedAt - 2 * MINUTE - 1000,
+      coreEventIds: scanScope.coreEventIds });
     activity.record({ action: "ledger.scan", sourceType: "BACKGROUND", actorType: "SYSTEM", actorId: "ledger.scan", durationMs: 840,
       subjectType: "provider_account", subjectId: providerAccountKey, occurredAt: capturedAt - 2 * MINUTE,
       details: { created_entries: 12, pages: 1, reason: "manual", status: "COMPLETED" } });
@@ -524,25 +554,44 @@ export async function createPreviewDemo(options: { port?: number; now?: number; 
         } : undefined;
         // Health is explicitly simulated; no scheduler, provider client or webhook transport runs.
         const healthy = () => ({ enabled: true, state: "healthy" as const, inFlight: false, lastAttemptAt: liveNow() - 3000, lastSuccessAt: liveNow() - 2000, lastErrorCode: null, consecutiveFailures: 0, paymentRevision: currentSettings.instanceSnapshot().paymentRevision });
+        const currentBackupHealth = createAsyncBackupHealthProvider({
+          backupDirectory: config.backupDir,
+          dataDirectory: config.dataDir,
+          masterKey: config.masterKey,
+        });
         const dependencies: AppDependencies = {
           config, database: currentDb, activity: currentActivity, identity: currentIdentity, settings: currentSettings,
           sites: currentSites, orders: currentOrders, ledger: currentLedger, reconciliation: currentReconciliation,
           webhookStore: currentWebhooks, retryWebhookDelivery, maintenance,
-          backupHealth: createAsyncBackupHealthProvider({
-            backupDirectory: config.backupDir,
-            dataDirectory: config.dataDir,
-            intervalMilliseconds: config.backupIntervalMilliseconds,
-          }),
+          backupHealth: currentBackupHealth,
           startedAt: new Date(capturedAt - 8 * DAY), clock: liveNow, demoMode: true,
           runtimeStatus: () => ({ configured: true, transitioning: false,
             paymentRevision: currentSettings.instanceSnapshot().paymentRevision, activeProviderAccountKey: providerAccountKey,
             scanIntervalMilliseconds: 60_000, maximumSuccessAgeMilliseconds: 120_000 }),
           ledgerHealth: healthy,
+          ledgerManualScan: () => ({ available: false, unavailable_reason: "demo_read_only", request: null }),
           accountHealth: () => ({ state: "healthy", lastSuccessAt: liveNow() - 2000, lastErrorCode: null, collectionReady: true }),
-          reconciliationHealth: () => ({ ...healthy(), pendingOrders: systemAnalytics(currentDb, 7, liveNow()).pending.orders, continuationPending: false }),
-          webhookHealth: () => ({ ...healthy(), pendingDeliveries: currentWebhooks.counts().pending, deadLetters: currentWebhooks.counts().dead }),
+          reconciliationHealth: () => ({ ...healthy(), pendingOrders: 0, continuationPending: false }),
+          webhookHealth: () => {
+            const counts = currentWebhooks.detailedCounts({ activePendingOnly: true });
+            return {
+              ...healthy(),
+              pendingDeliveries: counts.pending,
+              queuedDeliveries: counts.queued,
+              leasedDeliveries: counts.leased,
+              retryWaitDeliveries: counts.retryWait,
+              deadLetters: counts.dead,
+            };
+          },
           // Official metadata checks never start payment transports.
-          updateChecker: options.updateChecker ?? { check: async () => { throw new UpdateCheckUnavailable(3600); } },
+          updateChecker: options.updateChecker ?? {
+            check: async () => ({
+              status: "disabled" as const,
+              current_version: APP_VERSION,
+              checked_at: new Date(liveNow()).toISOString(),
+              reason: "当前预览环境未启用官方更新检查。",
+            }),
+          },
         };
         const app = createApp({ ...dependencies, demoMode: !options.interactive });
         // Payer pages always retain the demo bootstrap and disabled payment probes.
@@ -565,19 +614,40 @@ export async function createPreviewDemo(options: { port?: number; now?: number; 
             context.header("X-PerPay-Preview-Instance", previewInstanceId);
           }
         });
-        // Keep QR output non-payable after reopening the database as well.
+        const demoQrCache = new CollectionCodeSvgCache(24);
+        // Keep QR output non-payable after reopening the database as well, strictly using site-configured QR styling.
         preview.get("/api/public/v1/checkouts/:token/qr.svg", async context => {
-          const response = await publicApp.fetch(context.req.raw, context.env);
-          if (!response.ok) return response;
-          const headers = new Headers(response.headers);
-          headers.delete("content-length");
-          headers.delete("etag");
-          return new Response(renderCollectionCodeSvg(DEMO_QR_TEXT), { headers });
+          const token = context.req.param("token");
+          let checkout;
+          try {
+            checkout = currentOrders.publicCheckout(token);
+          } catch {
+            return publicApp.fetch(context.req.raw, context.env);
+          }
+          if (!checkout || checkout.checkout.status !== "OPEN" || checkout.payment.status !== "UNPAID" || !checkout.paymentInstructions) {
+            return publicApp.fetch(context.req.raw, context.env);
+          }
+          const qrSvg = demoQrCache.render(DEMO_QR_TEXT, {
+            ...(checkout.display?.qr_dot_style ? { dotStyle: checkout.display.qr_dot_style } : {}),
+            ...(checkout.display?.qr_center_badge ? { centerBadge: checkout.display.qr_center_badge } : {}),
+            fgColor: checkout.display?.qr_fg_color ?? null,
+          });
+          return new Response(qrSvg, {
+            status: 200,
+            headers: {
+              "content-type": "image/svg+xml; charset=utf-8",
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+              "cross-origin-resource-policy": "same-origin",
+              "content-security-policy": "default-src 'none'; style-src 'none'; sandbox",
+            },
+          });
         });
         preview.all("*", context => (context.req.path.startsWith("/checkout/") || context.req.path.startsWith("/api/public/") ? publicApp : app).fetch(context.req.raw, context.env));
-        return { app: preview, activity: currentActivity, close: async () => {
+        return { app: preview, activity: currentActivity, backupHealth: currentBackupHealth, close: async () => {
           for (const timer of pendingRetryTimers) clearTimeout(timer);
           pendingRetryTimers.clear();
+          await currentBackupHealth.stop();
           currentActivity.stop();
           currentDb.close();
           activity = undefined;

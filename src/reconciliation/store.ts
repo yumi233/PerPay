@@ -1,16 +1,22 @@
 import { assertSiteOrder, assertSiteLedger } from "../sites/admin-scope.ts";
 import { readManualCandidates, type ManualCandidateQuery, type ManualCandidatePage } from "./manual-candidates.ts";
-import { hasSettledPaymentIdentity, settledPaymentIdentitySql } from "./payment-identity.ts";
-import { manualOrderEligibilitySql, manualProviderAccountEligibilitySql } from "./manual-eligibility.ts";
+import {
+  hasOpenLedgerConflictIdentity,
+  hasSettledPaymentIdentity,
+  openLedgerConflictIdentitySql,
+  readPaymentHistory,
+  settledPaymentIdentitySql,
+} from "./payment-identity.ts";
+import { manualLedgerBlocked, manualOrderEligibilitySql, manualProviderAccountEligibilitySql } from "./manual-eligibility.ts";
 import { normalizeListQuery, MATCH_SORT_FIELDS, EXCEPTION_SORT_FIELDS, type MatchSort, type ExceptionSort, type ListQuery, type ListPosition } from "../shared/list-query.ts";
 import { listKeyset, listSearch } from "../database/list-query.ts";
 import { randomUUID } from "node:crypto";
-import { isArchivedOperation } from "../archive/keys.ts";
 import { auditContextAvailable, auditSiteContext } from "../audit/context.ts";
 import { appendAuditEvent } from "../database/identity-store.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 import type { AppDatabase } from "../database/database.ts";
+import { queueIndex } from "../database/queue-index.ts";
 import { OrderClockError, orderClockForDatabase, type OrderClock } from "../database/order-clock.ts";
 import { SANDBOX_PROVIDER_ENDPOINT } from "../settings/model.ts";
 import {
@@ -99,6 +105,8 @@ export interface FinancialExceptionSummary {
 }
 
 export interface ReconciliationLedgerProjection {
+  readonly alipayAccountId?: string | null;
+  readonly alipayAccountName?: string | null;
   readonly ledgerEntryId: string;
   readonly externalEventId: string;
   readonly semanticFingerprint: string;
@@ -168,6 +176,11 @@ export interface FinancialDecisionInput {
 
 export interface ManualSettlementInput {
   readonly expectedClientId?: string | undefined;
+  readonly reviewed?: {
+    readonly orderVersion: number;
+    readonly ledgerMatchCount: number;
+    readonly previousRefundOrderIds: readonly string[];
+  };
   readonly financialOperationId: string;
   readonly orderId: string;
   readonly ledgerEntryId: string;
@@ -349,10 +362,87 @@ interface ReviewOrderRow {
   readonly version: bigint | number;
 }
 
-/**
- * Reconciliation repository. Every decision method owns exactly one short
- * BEGIN IMMEDIATE transaction through AppDatabase.write().
- */
+// An open exception with no candidate normally waits for the administrator.
+// Revisit it if a later order occupies the matching time/amount interval,
+// or if the ledger state or resolution changes. Never cache identity checks.
+const requiresReconciliation = `
+    state IN ('UNALLOCATED', 'CANDIDATE') AND direction = 'CREDIT'
+    AND NOT (
+      ledger_entries.state = 'UNALLOCATED'
+      AND EXISTS (
+        SELECT 1
+          FROM financial_exceptions AS open_exception
+         WHERE open_exception.ledger_entry_id = ledger_entries.ledger_entry_id
+           AND open_exception.status = 'OPEN'
+      )
+      AND NOT EXISTS (
+        SELECT 1
+          FROM match_candidates AS active_candidate
+         WHERE active_candidate.ledger_entry_id = ledger_entries.ledger_entry_id
+           AND active_candidate.status = 'ELIGIBLE'
+      )
+      AND NOT EXISTS (
+        SELECT 1
+          FROM payment_orders AS orders
+          JOIN collection_profile_provider_accounts AS profile_provider
+            ON profile_provider.profile_id = orders.collection_profile_id
+          JOIN amount_slots AS slot ON slot.order_id = orders.order_id
+         WHERE profile_provider.provider_account_key = ledger_entries.provider_account_key
+           AND orders.currency = ledger_entries.currency
+           AND orders.payable_amount_cents = ledger_entries.amount_cents
+           AND orders.eligible_from < orders.expires_at
+           AND slot.occupied_from < orders.expires_at
+           AND (slot.released_at IS NULL OR (orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at))
+           AND ledger_entries.occurred_at + ledger_entries.occurred_at_precision_ms > orders.eligible_from
+           AND ledger_entries.occurred_at + ledger_entries.occurred_at_precision_ms > slot.occupied_from
+           AND ledger_entries.occurred_at < orders.expires_at
+           AND (slot.released_at IS NULL OR ledger_entries.occurred_at < slot.released_at)
+           AND orders.payment_status = 'UNPAID'
+      )
+    )`;
+
+const indexPendingLedger = queueIndex("ledger_entries", `
+  CREATE TEMP TABLE pending_ledger (
+    occurred_at INTEGER NOT NULL, ledger_entry_id TEXT NOT NULL UNIQUE,
+    PRIMARY KEY(occurred_at, ledger_entry_id)
+  ) WITHOUT ROWID;
+  CREATE TEMP VIEW eligible_ledger AS
+    SELECT occurred_at, ledger_entry_id FROM main.ledger_entries WHERE ${requiresReconciliation};
+  CREATE TEMP TRIGGER ledger_state_changed AFTER UPDATE OF state ON main.ledger_entries BEGIN
+    DELETE FROM pending_ledger WHERE ledger_entry_id = NEW.ledger_entry_id;
+    INSERT INTO pending_ledger SELECT occurred_at, ledger_entry_id FROM eligible_ledger
+      WHERE ledger_entry_id = NEW.ledger_entry_id;
+  END;
+  CREATE TEMP TRIGGER ledger_exception_opened AFTER INSERT ON main.financial_exceptions
+    WHEN NEW.ledger_entry_id IS NOT NULL BEGIN
+      DELETE FROM pending_ledger WHERE ledger_entry_id = NEW.ledger_entry_id
+        AND NOT EXISTS (SELECT 1 FROM eligible_ledger WHERE ledger_entry_id = NEW.ledger_entry_id);
+    END;
+  CREATE TEMP TRIGGER ledger_exception_resolved AFTER UPDATE OF status ON main.financial_exceptions
+    WHEN NEW.ledger_entry_id IS NOT NULL BEGIN
+      INSERT INTO pending_ledger SELECT occurred_at, ledger_entry_id FROM eligible_ledger
+        WHERE ledger_entry_id = NEW.ledger_entry_id ON CONFLICT DO NOTHING;
+    END;
+  CREATE TEMP TRIGGER ledger_new_slot AFTER INSERT ON main.amount_slots BEGIN
+    INSERT INTO pending_ledger
+      SELECT entry.occurred_at, entry.ledger_entry_id
+        FROM collection_profile_provider_accounts AS source
+        JOIN ledger_entries AS entry ON entry.provider_account_key = source.provider_account_key
+       WHERE source.profile_id = NEW.collection_profile_id
+         AND entry.direction = 'CREDIT' AND entry.state = 'UNALLOCATED'
+         AND entry.amount_cents = NEW.payable_amount_cents
+         AND entry.occurred_at > NEW.occupied_from - 1000
+         AND entry.occurred_at + entry.occurred_at_precision_ms > NEW.occupied_from
+         AND entry.occurred_at < (SELECT expires_at FROM payment_orders WHERE order_id = NEW.order_id)
+      ON CONFLICT DO NOTHING;
+  END;
+`, `
+  -- A state-index scan would revisit every unallocated row for every page.
+  INSERT INTO pending_ledger SELECT occurred_at, ledger_entry_id FROM main.ledger_entries NOT INDEXED
+   WHERE rowid > ? AND rowid <= ? AND ${requiresReconciliation} ON CONFLICT DO NOTHING
+`);
+
+/** Each decision owns a short BEGIN IMMEDIATE transaction through AppDatabase.write(). */
 export class ReconciliationStore {
   readonly #database: DatabaseOwner;
   readonly #clock: OrderClock;
@@ -364,6 +454,48 @@ export class ReconciliationStore {
 
   reconcileEntry(ledgerEntryId: string, nowInput?: number): ReconcileEntryResult {
     requireIdentifier(ledgerEntryId, "ledger entry ID");
+    const preflight = this.#database.read<ReconcileEntryResult | null>((connection) => {
+      const entry = readLedgerEntry(connection, ledgerEntryId);
+      // A new credit requires a decision. Check its source, matches and
+      // conflicts once inside the write transaction, not twice per receipt.
+      const existingOpen = entry?.state === "UNALLOCATED" && entry.direction === "CREDIT"
+        ? findOpenExceptionForLedgerEntry(connection, ledgerEntryId)
+        : null;
+      if (entry?.state === "UNALLOCATED" && entry.direction === "CREDIT" && !existingOpen) return null;
+      if (entry && connection.prepare(
+        "SELECT 1 FROM provider_account_bindings WHERE provider_account_key = ? AND provider_endpoint = ?",
+      ).get(entry.provider_account_key, SANDBOX_PROVIDER_ENDPOINT)) {
+        return { kind: "ignored", ledgerEntryId };
+      }
+      if (
+        !entry ||
+        entry.state === "CONFLICT" ||
+        entry.state === "ISOLATED" ||
+        entry.state === "IGNORED" ||
+        hasOpenLedgerConflict(connection, ledgerEntryId) ||
+        entry.direction === "DEBIT"
+      ) {
+        return { kind: "ignored", ledgerEntryId };
+      }
+      const activeMatch = readActiveMatchForEntry(connection, ledgerEntryId);
+      if (activeMatch) {
+        return { kind: "allocated", ledgerEntryId, paymentMatchId: activeMatch.paymentMatchId };
+      }
+      if (entry.state === "ALLOCATED") return null;
+      if (hasSettledPaymentIdentity(connection, ledgerEntryId, "automatic")) {
+        return { kind: "ignored", ledgerEntryId };
+      }
+      if (existingOpen) {
+        const hasEligibleCandidate = connection.prepare(
+          "SELECT 1 FROM match_candidates WHERE ledger_entry_id = ? AND status = 'ELIGIBLE' LIMIT 1",
+        ).get(ledgerEntryId) !== undefined;
+        if (!hasEligibleCandidate && readCandidateFacts(connection, entry).length === 0) {
+          return { kind: "unmatched", ledgerEntryId, exceptionId: existingOpen.exceptionId };
+        }
+      }
+      return null;
+    });
+    if (preflight !== null) return preflight;
     return this.#database.write((connection) => {
       const entry = readLedgerEntry(connection, ledgerEntryId);
       // Historical identity belongs to the immutable source binding, even if
@@ -373,7 +505,6 @@ export class ReconciliationStore {
       ).get(entry.provider_account_key, SANDBOX_PROVIDER_ENDPOINT)) {
         return { kind: "ignored", ledgerEntryId };
       }
-      const now = financialNow(connection, nowInput, this.#clock);
       if (
         !entry ||
         entry.state === "CONFLICT" ||
@@ -397,8 +528,9 @@ export class ReconciliationStore {
       }
       // A different source copy already represents this payment. Keep its
       // immutable evidence, but never create a second settlement or candidate.
-      if (hasSettledPaymentIdentity(connection, ledgerEntryId)) return { kind: "ignored", ledgerEntryId };
+      if (hasSettledPaymentIdentity(connection, ledgerEntryId, "automatic")) return { kind: "ignored", ledgerEntryId };
 
+      const now = financialNow(connection, nowInput, this.#clock);
       const settledOrderOverlap = readSettledOrderOverlap(connection, entry);
       const facts = readCandidateFacts(connection, entry);
       const candidates = facts
@@ -491,6 +623,10 @@ export class ReconciliationStore {
     });
   }
 
+  indexPendingPage(): boolean {
+    return this.#database.read((connection) => indexPendingLedger(connection, true));
+  }
+
   pendingLedgerPage(
     cursor: ReconciliationSweepCursor | null,
     limit = MAX_RECONCILIATION_BATCH_SIZE,
@@ -502,38 +638,28 @@ export class ReconciliationStore {
         throw new RangeError("reconciliation cursor occurrence is invalid");
       }
     }
-    const rows = this.#database.read((connection) => connection
-      .prepare(
-        `SELECT ledger_entry_id, occurred_at
-          FROM ledger_entries
-          WHERE state IN ('UNALLOCATED', 'CANDIDATE') AND direction = 'CREDIT'
-            AND NOT ${settledPaymentIdentitySql(connection, "ledger_entries")}
+    const rows = this.#database.read((connection) => {
+      indexPendingLedger(connection);
+      return connection.prepare(
+        `SELECT pending.ledger_entry_id, pending.occurred_at
+           FROM pending_ledger AS pending CROSS JOIN ledger_entries
+          WHERE ledger_entries.ledger_entry_id = pending.ledger_entry_id
+            ${cursor ? "AND (pending.occurred_at, pending.ledger_entry_id) > (?, ?)" : ""}
+            AND NOT ${settledPaymentIdentitySql(connection, "ledger_entries", "automatic")}
             AND NOT EXISTS (
               SELECT 1 FROM provider_account_bindings AS source
                WHERE source.provider_account_key = ledger_entries.provider_account_key
                  AND source.provider_endpoint = ?
             )
-            AND NOT EXISTS (
-              SELECT 1
-                FROM ledger_conflicts AS conflict
-               WHERE conflict.existing_ledger_entry_id = ledger_entries.ledger_entry_id
-                 AND conflict.status = 'OPEN'
-            )
-            AND (
-              ? IS NULL OR occurred_at > ? OR
-              (occurred_at = ? AND ledger_entry_id > ?)
-            )
-          ORDER BY occurred_at, ledger_entry_id
+            AND NOT ${openLedgerConflictIdentitySql(connection, "ledger_entries")}
+          ORDER BY pending.occurred_at, pending.ledger_entry_id
           LIMIT ?`,
-      )
-      .all(
+      ).all(
+        ...(cursor ? [cursor.occurredAt, cursor.ledgerEntryId] : []),
         SANDBOX_PROVIDER_ENDPOINT,
-        cursor?.occurredAt ?? null,
-        cursor?.occurredAt ?? null,
-        cursor?.occurredAt ?? null,
-        cursor?.ledgerEntryId ?? null,
         limit + 1,
-      ) as unknown as Array<{ ledger_entry_id: string; occurred_at: bigint | number }>);
+      ) as unknown as Array<{ ledger_entry_id: string; occurred_at: bigint | number }>;
+    });
     const selected = rows.slice(0, limit);
     const last = selected.at(-1);
     return Object.freeze({
@@ -548,13 +674,19 @@ export class ReconciliationStore {
     });
   }
 
-  reconcileOrder(orderId: string, limit = MAX_RECONCILIATION_BATCH_SIZE, nowInput?: number): ReconciliationBatchResult {
+  reconcileOrder(
+    orderId: string,
+    limit = MAX_RECONCILIATION_BATCH_SIZE,
+    nowInput?: number,
+    cursor: ReconciliationSweepCursor | null = null,
+    deadline = Infinity,
+  ): ReconciliationBatchResult & { readonly nextCursor: ReconciliationSweepCursor | null } {
     requireIdentifier(orderId, "order ID");
     validateBatchLimit(limit);
-    const ids = this.#database.read((connection) =>
+    const rows = this.#database.read((connection) =>
       (connection
         .prepare(
-          `SELECT entry.ledger_entry_id
+          `SELECT entry.ledger_entry_id, entry.occurred_at
              FROM payment_orders AS orders
              JOIN collection_profiles AS profile
                ON profile.profile_id = orders.collection_profile_id
@@ -566,35 +698,45 @@ export class ReconciliationStore {
               AND entry.direction = 'CREDIT'
               AND entry.currency = orders.currency
               AND entry.amount_cents = orders.payable_amount_cents
+              AND entry.occurred_at > orders.eligible_from - 1000
+              AND orders.eligible_from < orders.expires_at
+              AND slot.occupied_from < orders.expires_at
+              AND (slot.released_at IS NULL OR (orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at))
               AND entry.occurred_at + entry.occurred_at_precision_ms > orders.eligible_from
               AND entry.occurred_at + entry.occurred_at_precision_ms > slot.occupied_from
               AND entry.occurred_at < orders.expires_at
               AND (slot.released_at IS NULL OR entry.occurred_at < slot.released_at)
             WHERE orders.order_id = ?
+              ${cursor ? "AND (entry.occurred_at, entry.ledger_entry_id) > (?, ?)" : ""}
               AND entry.state IN ('UNALLOCATED', 'CANDIDATE')
-              AND NOT ${settledPaymentIdentitySql(connection, "entry")}
+              AND NOT ${settledPaymentIdentitySql(connection, "entry", "automatic")}
               AND NOT EXISTS (
                 SELECT 1 FROM provider_account_bindings AS source
                  WHERE source.provider_account_key = entry.provider_account_key
                    AND source.provider_endpoint = ?
               )
-              AND NOT EXISTS (
-                SELECT 1
-                  FROM ledger_conflicts AS conflict
-                 WHERE conflict.existing_ledger_entry_id = entry.ledger_entry_id
-                   AND conflict.status = 'OPEN'
-              )
+              AND NOT ${openLedgerConflictIdentitySql(connection, "entry")}
             ORDER BY entry.occurred_at, entry.ledger_entry_id
             LIMIT ?`,
         )
-        .all(orderId, SANDBOX_PROVIDER_ENDPOINT, limit + 1) as Array<{ ledger_entry_id: string }>).map((row) => row.ledger_entry_id),
+        .all(orderId, ...(cursor ? [cursor.occurredAt, cursor.ledgerEntryId] : []), SANDBOX_PROVIDER_ENDPOINT, limit + 1) as
+          Array<{ ledger_entry_id: string; occurred_at: number | bigint }>),
     );
-    const selected = ids.slice(0, limit);
-    const results = selected.map((ledgerEntryId) => this.reconcileEntry(ledgerEntryId, nowInput));
+    const results: ReconcileEntryResult[] = [];
+    for (const row of rows) {
+      results.push(this.reconcileEntry(row.ledger_entry_id, nowInput));
+      if (results.length === limit || performance.now() >= deadline) break;
+    }
+    const last = rows[results.length - 1];
+    const hasMore = results.length < rows.length;
     return Object.freeze({
       processed: results.length,
       results: Object.freeze(results),
-      hasMore: ids.length > limit,
+      hasMore,
+      nextCursor: hasMore && last ? {
+        occurredAt: toSafeInteger(last.occurred_at, "order reconciliation cursor occurrence"),
+        ledgerEntryId: last.ledger_entry_id,
+      } : null,
     });
   }
 
@@ -617,9 +759,17 @@ export class ReconciliationStore {
     return this.#database.read(connection => {
       const page = readManualCandidates(connection, "ledger-entries", query);
       if (!page) return null;
-      const rows = connection.prepare(REVIEW_LEDGER_COLUMNS + " WHERE ledger_entry_id IN (SELECT value FROM json_each(?))")
-        .all(JSON.stringify(page.selections.map(item => item.id))) as unknown as ReviewLedgerRow[];
-      const records = new Map(rows.map(row => [row.ledger_entry_id, mapReviewLedger(row)]));
+      const rows = connection.prepare(`
+        SELECT entry.*, generation.account_id, account.name AS account_name
+          FROM ledger_entries entry
+          LEFT JOIN alipay_account_generations generation USING (provider_account_key)
+          LEFT JOIN alipay_accounts account ON account.account_id = generation.account_id
+         WHERE entry.ledger_entry_id IN (SELECT value FROM json_each(?))`)
+        .all(JSON.stringify(page.selections.map(item => item.id))) as unknown as
+          Array<ReviewLedgerRow & { account_id: string | null; account_name: string | null }>;
+      const records = new Map(rows.map(row => [row.ledger_entry_id, {
+        ...mapReviewLedger(row), alipayAccountId: row.account_id, alipayAccountName: row.account_name,
+      }]));
       return { items: page.selections.map(item => ({record: records.get(item.id)!, recommendation: item.recommendation})), nextPosition: page.nextPosition };
     });
   }
@@ -651,13 +801,21 @@ export class ReconciliationStore {
       assertSiteLedger(connection, input.expectedClientId, input.ledgerEntryId);
       const entry = requireLedgerEntry(connection, input.ledgerEntryId);
       const order = requireOrderDecision(connection, input.orderId);
+      const history = readPaymentHistory(connection, input.ledgerEntryId);
+      const reviewed = input.reviewed;
+      if (reviewed && (
+        reviewed.orderVersion !== Number(order.version) ||
+        reviewed.ledgerMatchCount !== history.ledgerMatchCount ||
+        reviewed.previousRefundOrderIds.length !== history.previousRefundOrderIds.length ||
+        history.previousRefundOrderIds.some((id) => !reviewed.previousRefundOrderIds.includes(id))
+      )) {
+        throw new ReconciliationError("match_state_conflict", "order or ledger association changed after review");
+      }
       if (
-        entry.direction !== "CREDIT" ||
         entry.currency !== order.currency ||
-        !["UNALLOCATED", "CANDIDATE", "CONFLICT"].includes(entry.state) ||
+        manualLedgerBlocked(connection, entry.ledger_entry_id) ||
         !connection.prepare(`SELECT 1 FROM payment_orders AS orders WHERE orders.order_id = ? AND ${manualOrderEligibilitySql("orders")}`).get(order.order_id) ||
-        (order.payment_status === "DISPUTED" && reason === null) ||
-        hasSettledPaymentIdentity(connection, entry.ledger_entry_id) ||
+        ((order.payment_status === "DISPUTED" || history.previousRefundOrderIds.length > 0) && reason === null) ||
         !manualOrderUsesProviderAccount(connection, order.order_id, entry.ledger_entry_id)
       ) {
         throw new ReconciliationError("match_state_conflict", "manual settlement facts are not eligible");
@@ -959,7 +1117,7 @@ export class ReconciliationStore {
         matches: readPaymentMatchDetails(connection, selected.map(mapPaymentMatch)),
         nextCursor: rows.length > limit && last
           ? Object.freeze({
-              ...(requestedQuery ? {position: {value: toSafeInteger(last.list_sort_value, "match sort value"), keys: [last.payment_match_id]}} : {}),
+              position: {value: toSafeInteger(last.list_sort_value, "match sort value"), keys: [last.payment_match_id]},
               eventSequence: toSafeInteger(
                 last.event_sequence,
                 "payment match history cursor sequence",
@@ -1152,16 +1310,7 @@ function readLedgerEntry(connection: DatabaseSync, ledgerEntryId: string): Ledge
 }
 
 function hasOpenLedgerConflict(connection: DatabaseSync, ledgerEntryId: string): boolean {
-  const row = connection
-    .prepare(
-      `SELECT EXISTS(
-         SELECT 1
-           FROM ledger_conflicts
-          WHERE existing_ledger_entry_id = ? AND status = 'OPEN'
-       ) AS has_conflict`,
-    )
-    .get(ledgerEntryId) as { has_conflict: bigint | number };
-  return Number(row.has_conflict) === 1;
+  return hasOpenLedgerConflictIdentity(connection, ledgerEntryId);
 }
 
 function readReviewLedgerEntry(
@@ -1341,6 +1490,9 @@ function readCandidateFacts(connection: DatabaseSync, entry: LedgerEntryRow): Ca
         WHERE profile_provider.provider_account_key = ?
           AND orders.currency = ?
           AND orders.payable_amount_cents = ?
+          AND orders.eligible_from < orders.expires_at
+          AND slot.occupied_from < orders.expires_at
+          AND (slot.released_at IS NULL OR (orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at))
           AND ? + ? > orders.eligible_from
           AND ? + ? > slot.occupied_from
           AND ? < orders.expires_at
@@ -1393,6 +1545,9 @@ function readSettledOrderOverlap(
                   )
               AND slot.payable_amount_cents = ?
               AND orders.currency = ?
+              AND orders.eligible_from < orders.expires_at
+              AND slot.occupied_from < orders.expires_at
+              AND (slot.released_at IS NULL OR (orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at))
               AND ? + ? > orders.eligible_from
               AND ? + ? > slot.occupied_from
               AND ? < orders.expires_at
@@ -1508,6 +1663,9 @@ function classifyUnmatchedCredit(
           AND orders.currency = ?
           AND orders.payable_amount_cents != ?
           AND orders.payment_status = 'UNPAID'
+          AND orders.eligible_from < orders.expires_at
+          AND slot.occupied_from < orders.expires_at
+          AND (slot.released_at IS NULL OR (orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at))
           AND ? + ? > orders.eligible_from
           AND ? + ? > slot.occupied_from
           AND ? < orders.expires_at
@@ -1659,7 +1817,7 @@ function autoSettleCandidate(
     order.payment_status !== "UNPAID" ||
     order.payment_basis !== "NONE" ||
     order.received_amount_cents !== null ||
-    hasSettledPaymentIdentity(connection, entry.ledger_entry_id) ||
+    hasSettledPaymentIdentity(connection, entry.ledger_entry_id, "automatic") ||
     readActiveMatchForOrder(connection, order.order_id) !== null
   ) {
     throw new ReconciliationError("match_state_conflict", "automatic settlement facts have changed");
@@ -2051,7 +2209,9 @@ function resolveEntryExceptions(
           SET status = 'RESOLVED', resolution_operation_id = ?,
               resolution_json = ?, resolution_fingerprint = ?, resolved_at = ?
         WHERE ledger_entry_id = ? AND status = 'OPEN'
-          AND order_id IS NOT NULL AND order_id != ?`,
+          AND order_id IS NOT NULL AND order_id != ?
+          AND NOT (exception_type = 'RECONCILIATION_CONFLICT'
+            AND json_extract(details_json, '$.reason') = 'settlement_reversed')`,
     )
     .run(
       operation.financialOperationId,
@@ -2076,9 +2236,6 @@ function insertFinancialOperation(
     readonly now: number;
   },
 ): FinancialOperation {
-  if (isArchivedOperation(connection, "FINANCIAL", { operationId: input.financialOperationId, operationKey: input.operationKey })) {
-    throw new ReconciliationError("operation_conflict", "此财务操作已归档，操作编号不能再次使用");
-  }
   const requestFingerprint = financialOperationFingerprint(input.fingerprintInput);
   assertChangedOnce(
     connection
@@ -2128,9 +2285,6 @@ function readDecisionReplay(
 ): FinancialOperation | null {
   const existing = readOperation(connection, financialOperationId);
   if (!existing) {
-    if (isArchivedOperation(connection, "FINANCIAL", { operationId: financialOperationId })) {
-      throw new ReconciliationError("operation_conflict", "此财务操作已归档，操作编号不能再次使用");
-    }
     return null;
   }
   if (
@@ -2154,9 +2308,6 @@ function readOperationByKey(connection: DatabaseSync, operationKey: string): Fin
   const row = connection
     .prepare(`${OPERATION_COLUMNS} WHERE operation_key = ?`)
     .get(operationKey) as unknown as FinancialOperationRow | undefined;
-  if (!row && isArchivedOperation(connection, "FINANCIAL", { operationKey })) {
-    throw new ReconciliationError("operation_conflict", "此财务操作已归档，操作编号不能再次使用");
-  }
   return row ? mapOperation(row) : null;
 }
 

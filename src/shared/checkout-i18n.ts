@@ -179,7 +179,11 @@ export interface CheckoutMessages {
     readonly returnMerchantResolve: string;
     readonly openAlipay: string;
     readonly queryOpen: string;
+    readonly reviewPayment: string;
+    readonly resumePayment: string;
     readonly queryTerminal: string;
+    readonly queryDisputed: string;
+    readonly queryClosed: string;
     readonly retryOrder: string;
     readonly reloadPage: string;
   };
@@ -218,6 +222,7 @@ export interface CheckoutMessages {
   readonly summary: {
     readonly regionLabel: string;
     readonly heading: string;
+    readonly paymentHeading: string;
     readonly product: string;
     readonly merchantOrderNo: string;
     readonly originalAmount: string;
@@ -226,6 +231,14 @@ export interface CheckoutMessages {
     readonly refundFullTitle: string;
     readonly refundPartialTitle: string;
     readonly refundDetail: string;
+    readonly highlightsHeading: string;
+    readonly faqHeading: string;
+    readonly supportQrTrigger: string;
+    readonly supportQrTitle: string;
+    readonly supportQrHint: string;
+    readonly standeeHeader: string;
+    readonly standeeFooter: string;
+    readonly confirmedGuideCta: string;
   };
   readonly helpDefaultLabel: string;
   readonly localeSwitcher: {
@@ -252,7 +265,8 @@ export interface CheckoutMessages {
     readonly scanning: string;
     readonly reconciling: string;
     readonly notFoundCompleted: string;
-    readonly notFoundFailed: string;
+    readonly waitingForCoverage: string;
+    readonly verificationFailed: string;
     readonly syncing: string;
     readonly queryFailedOrder: string;
     readonly refreshTimeout: string;
@@ -275,7 +289,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
   "zh-CN": {
     states: {
       UNPAID: { badge: "待付款", heading: "支付宝付款", detail: "" },
-      CONFIRMED: { badge: "已付款", heading: "付款成功", detail: "" },
+      CONFIRMED: { badge: "已付款", heading: "付款成功", detail: "收款已确认。如商家页面尚未更新，请刷新原订单，勿重复付款。" },
       DISPUTED: {
         badge: "核实中",
         heading: "付款待商家核实",
@@ -284,7 +298,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       CLOSED: {
         badge: "已关闭",
         heading: "订单已关闭",
-        detail: "该订单已关闭，请勿继续付款。",
+        detail: "请勿继续付款。如已扣款，请联系商家核对。",
       },
       EXPIRED: {
         badge: "已过期",
@@ -300,12 +314,12 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       RATE_LIMITED: {
         badge: "稍后自动重试",
         heading: "当前访问较多",
-        detail: "请稍候片刻，页面会自动重新加载。",
+        detail: "",
       },
       UNAVAILABLE: {
         badge: "暂不可用",
         heading: "收银台暂不可用",
-        detail: "服务暂时维护或异常，请暂勿付款，页面会自动重新加载。",
+        detail: "请暂勿付款，页面会自动重试。",
       },
     },
     pageTitle: (subject, systemName) => `${subject} | ${systemName} 收银台`,
@@ -322,7 +336,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
     amountLabels: {
       payable: "应付金额",
       paid: "实付金额",
-      order: "订单金额",
+      order: "商品原价",
     },
     copyAmountAria: (formatted) => `应付金额 ${formatted}，点击复制`,
     copyAmountTitle: "点击复制应付金额",
@@ -338,18 +352,22 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       returnMerchantResolve: "返回商家处理",
       openAlipay: "打开支付宝",
       queryOpen: "我已付款，查询状态",
+      reviewPayment: "核对付款结果",
+      resumePayment: "还没付款，返回付款码",
       queryTerminal: "刷新付款状态",
+      queryDisputed: "刷新核实结果",
+      queryClosed: "已付款？刷新确认",
       retryOrder: "重新获取订单",
       reloadPage: "刷新页面",
     },
     qr: {
-      triggerAria: "放大付款二维码（右键可复制或保存）",
-      triggerTitle: "点击放大，右键可复制或保存",
+      triggerAria: "放大付款二维码",
+      triggerTitle: "点击放大付款二维码",
       alt: "用于支付此订单的支付宝付款二维码",
       dialogTitle: "付款二维码",
       dialogCloseAria: "关闭二维码",
       dialogAlt: "放大的支付宝付款二维码",
-      dialogDescription: "请严格按此金额付款，切勿修改金额或重复付款。",
+      dialogDescription: "请按此金额付款，勿重复付款。",
       zoom: "放大二维码",
       copy: "复制二维码",
       copied: "已复制",
@@ -357,10 +375,10 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       failedTitle: "二维码加载失败",
       failedRetry: "重新加载二维码",
       saveSuccess: "二维码已开始下载，请保存后用支付宝扫码付款。",
-      saveFailed: "二维码图片保存失败，请重试或直接截图保存。",
+      saveFailed: "二维码图片保存失败，请重试或截图。",
       copySuccess: "已复制二维码图片，可直接粘贴或扫码付款。",
-      copyFailed: "二维码图片复制失败，请点击“保存二维码”或直接截图保存。",
-      copyUnsupported: "当前浏览器不支持直接复制图片，请点击“保存二维码”或截图保存。",
+      copyFailed: "复制失败，请保存二维码或截图。",
+      copyUnsupported: "浏览器不支持复制图片，请保存二维码或截图。",
     },
     alipayLaunch: {
       wechatBlocked:
@@ -369,28 +387,37 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
         `正在打开支付宝，请严格按 ${amount} 付款；如未自动跳转，请保存二维码后扫码。`,
       launchingCopied: (amount) =>
         `已复制应付金额 ${amount}，正在打开支付宝；如未自动跳转，请保存二维码后扫码。`,
-      unavailable: "暂时无法获取支付宝跳转链接，请保存二维码后扫码付款。",
-      unsupported: "当前订单暂不支持直接唤起支付宝，请保存二维码后扫码付款。",
+      unavailable: "暂时无法打开支付宝，请保存二维码后扫码付款。",
+      unsupported: "此订单不支持直接打开支付宝，请保存二维码后扫码付款。",
     },
     instructions: {
       desktop: (amount) =>
-        `打开支付宝“扫一扫”，严格按 ${amount} 付款，切勿修改金额。`,
+        `打开支付宝「扫一扫」，严格按 ${amount} 付款，切勿修改金额。`,
       mobileLaunch: (amount) =>
-        `点“打开支付宝”或扫码，严格按 ${amount} 付款`,
+        `点「打开支付宝」或扫码，严格按 ${amount} 付款`,
       mobileScan: (amount) =>
-        `点击二维码放大保存后用支付宝扫码，严格按 ${amount} 付款`,
+        `保存二维码后用支付宝扫一扫，严格按 ${amount} 付款`,
     },
     summary: {
       regionLabel: "订单信息",
       heading: "订单信息",
+      paymentHeading: "付款信息",
       product: "商品",
       merchantOrderNo: "商家订单号",
       originalAmount: "商品原价",
-      adjustment: "自动核对微调",
+      adjustment: "订单识别尾数",
       actualPayable: "实际应付",
       refundFullTitle: "订单已有全额退款记录",
       refundPartialTitle: "订单已有部分退款记录",
       refundDetail: "具体退款金额与到账进度请联系商家确认。",
+      highlightsHeading: "权益与须知",
+      faqHeading: "常见问题",
+      supportQrTrigger: "扫码联系客服",
+      supportQrTitle: "联系客服",
+      supportQrHint: "扫码添加客服，或先保存二维码。",
+      standeeHeader: "支付宝扫一扫付款",
+      standeeFooter: "请按页面应付金额准确支付",
+      confirmedGuideCta: "立即前往",
     },
     helpDefaultLabel: "商家帮助",
     localeSwitcher: {
@@ -408,20 +435,21 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       stillChecking: "仍在查询付款结果，页面会自动更新，请勿重复付款。",
       offline: "网络已断开，恢复连接后会自动刷新订单状态。",
       online: "网络已恢复，正在刷新订单状态…",
-      checking: "正在查询付款结果…",
+      checking: "正在查询付款结果，请勿重复付款。",
       queryIncompleteOrder:
         "本次查询未完成，页面会继续自动刷新，请勿重复付款。",
       queryIncompleteMissing: "暂时无法获取订单，页面会继续自动刷新。",
       rateLimited: "查询过于频繁，请稍候，页面会自动刷新。",
       refreshUnavailable: "订单状态暂时无法刷新，当前显示的是上次获取的结果。",
       queueWaiting: (seconds) =>
-        `正在排队查询，约 ${seconds} 秒后自动刷新，请稍候。`,
-      scanning: "正在查询付款记录，请稍候…",
-      reconciling: "正在确认付款结果，请稍候…",
+        `正在排队查询，约 ${seconds} 秒后再次查账，请勿重复付款。`,
+      waitingForCoverage: "账单还没同步，稍后会自动核对，请勿重复付款。",
+      scanning: "正在查询付款记录，请勿重复付款。",
+      reconciling: "正在确认付款结果，请勿重复付款。",
       notFoundCompleted:
-        "暂未查到付款，支付宝到账可能有几秒延迟，页面会自动刷新，请勿重复付款。",
-      notFoundFailed:
-        "暂未查到付款或同步稍有延迟，页面会自动刷新，请勿重复付款。",
+        "暂未查到付款。若支付宝已扣款，请等待自动更新或联系商家核对，勿重复付款。",
+      verificationFailed:
+        "本次查账失败，付款结果尚不确定。页面会自动刷新，请勿重复付款。",
       syncing: "付款结果同步中，页面会自动刷新，请勿重复付款。",
       queryFailedOrder: "查询暂时失败，页面会继续自动刷新，请勿重复付款。",
       refreshTimeout: "刷新超时，页面会自动重试。",
@@ -430,7 +458,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       notFoundTitle: "收银台不存在",
       notFoundDetail: "付款链接可能已失效或不完整，请向商家获取新的付款链接。",
       rateLimitedTitle: "请求过于频繁，请稍后重试",
-      rateLimitedDetail: "请等待片刻后手动重新加载。若仍受限，请稍后再试。",
+      rateLimitedDetail: "请稍后重新加载页面。",
       reload: "重新加载页面",
     },
     preview: {
@@ -442,7 +470,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
   "zh-TW": {
     states: {
       UNPAID: { badge: "待付款", heading: "支付寶付款", detail: "" },
-      CONFIRMED: { badge: "已付款", heading: "付款成功", detail: "" },
+      CONFIRMED: { badge: "已付款", heading: "付款成功", detail: "收款已確認。如商家頁面尚未更新，請重新整理原訂單，勿重複付款。" },
       DISPUTED: {
         badge: "核實中",
         heading: "付款待商家核實",
@@ -451,7 +479,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       CLOSED: {
         badge: "已關閉",
         heading: "訂單已關閉",
-        detail: "此訂單已關閉，請勿繼續付款。",
+        detail: "請勿繼續付款。如已扣款，請聯繫商家核對。",
       },
       EXPIRED: {
         badge: "已過期",
@@ -467,12 +495,12 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       RATE_LIMITED: {
         badge: "稍後自動重試",
         heading: "目前存取人數較多",
-        detail: "請稍候片刻，頁面會自動重新載入。",
+        detail: "",
       },
       UNAVAILABLE: {
         badge: "暫不可用",
         heading: "收銀台暫不可用",
-        detail: "服務暫時維護或異常，請暫勿付款，頁面會自動重新載入。",
+        detail: "請暫勿付款，頁面會自動重試。",
       },
     },
     pageTitle: (subject, systemName) => `${subject} | ${systemName} 收銀台`,
@@ -489,7 +517,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
     amountLabels: {
       payable: "應付金額",
       paid: "實付金額",
-      order: "訂單金額",
+      order: "商品原價",
     },
     copyAmountAria: (formatted) => `應付金額 ${formatted}，點擊複製`,
     copyAmountTitle: "點擊複製應付金額",
@@ -505,18 +533,22 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       returnMerchantResolve: "返回商家處理",
       openAlipay: "開啟支付寶",
       queryOpen: "我已付款，查詢狀態",
+      reviewPayment: "核對付款結果",
+      resumePayment: "還沒付款，返回付款碼",
       queryTerminal: "重新整理付款狀態",
+      queryDisputed: "重新整理核實結果",
+      queryClosed: "已付款？重新整理確認",
       retryOrder: "重新取得訂單",
       reloadPage: "重新整理頁面",
     },
     qr: {
-      triggerAria: "放大付款 QR Code（右鍵可複製或儲存）",
-      triggerTitle: "點擊放大，右鍵可複製或儲存",
+      triggerAria: "放大付款 QR Code",
+      triggerTitle: "點擊放大付款 QR Code",
       alt: "用於支付此訂單的支付寶付款 QR Code",
       dialogTitle: "付款 QR Code",
       dialogCloseAria: "關閉 QR Code",
       dialogAlt: "放大的支付寶付款 QR Code",
-      dialogDescription: "請嚴格按此金額付款，切勿修改金額或重複付款。",
+      dialogDescription: "請按此金額付款，勿重複付款。",
       zoom: "放大 QR Code",
       copy: "複製 QR Code",
       copied: "已複製",
@@ -524,10 +556,10 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       failedTitle: "QR Code 載入失敗",
       failedRetry: "重新載入 QR Code",
       saveSuccess: "QR Code 已開始下載，請儲存後使用支付寶掃碼付款。",
-      saveFailed: "QR Code 圖片儲存失敗，請重試或直接截圖儲存。",
+      saveFailed: "QR Code 儲存失敗，請重試或截圖。",
       copySuccess: "已複製 QR Code 圖片，可直接貼上或掃碼付款。",
-      copyFailed: "QR Code 圖片複製失敗，請點擊「儲存 QR Code」或直接截圖儲存。",
-      copyUnsupported: "目前瀏覽器不支援直接複製圖片，請點擊「儲存 QR Code」或截圖儲存。",
+      copyFailed: "複製失敗，請儲存 QR Code 或截圖。",
+      copyUnsupported: "瀏覽器不支援複製圖片，請儲存 QR Code 或截圖。",
     },
     alipayLaunch: {
       wechatBlocked:
@@ -536,8 +568,8 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
         `正在開啟支付寶，請嚴格按 ${amount} 付款；如未自動跳轉，請儲存 QR Code 後掃碼。`,
       launchingCopied: (amount) =>
         `已複製應付金額 ${amount}，正在開啟支付寶；如未自動跳轉，請儲存 QR Code 後掃碼。`,
-      unavailable: "暫時無法取得支付寶跳轉連結，請儲存 QR Code 後掃碼付款。",
-      unsupported: "目前訂單暫不支援直接喚起支付寶，請儲存 QR Code 後掃碼付款。",
+      unavailable: "暫時無法開啟支付寶，請儲存 QR Code 後掃碼付款。",
+      unsupported: "此訂單不支援直接開啟支付寶，請儲存 QR Code 後掃碼付款。",
     },
     instructions: {
       desktop: (amount) =>
@@ -545,19 +577,28 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       mobileLaunch: (amount) =>
         `點「開啟支付寶」或掃碼，嚴格按 ${amount} 付款`,
       mobileScan: (amount) =>
-        `點擊 QR Code 放大儲存後用支付寶掃碼，嚴格按 ${amount} 付款`,
+        `儲存 QR Code 後用支付寶掃一掃，嚴格按 ${amount} 付款`,
     },
     summary: {
       regionLabel: "訂單資訊",
       heading: "訂單資訊",
+      paymentHeading: "付款資訊",
       product: "商品",
       merchantOrderNo: "商家訂單編號",
       originalAmount: "商品原價",
-      adjustment: "自動核對微調",
+      adjustment: "訂單識別尾數",
       actualPayable: "實際應付",
       refundFullTitle: "訂單已有全額退款紀錄",
       refundPartialTitle: "訂單已有部分退款紀錄",
       refundDetail: "具體退款金額與入帳進度請聯繫商家確認。",
+      highlightsHeading: "權益與須知",
+      faqHeading: "常見問題",
+      supportQrTrigger: "掃碼聯繫客服",
+      supportQrTitle: "聯繫客服",
+      supportQrHint: "掃碼加入客服，或先儲存 QR Code。",
+      standeeHeader: "支付寶掃一掃付款",
+      standeeFooter: "請按頁面應付金額準確支付",
+      confirmedGuideCta: "立即前往",
     },
     helpDefaultLabel: "商家協助",
     localeSwitcher: {
@@ -575,20 +616,21 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       stillChecking: "仍在查詢付款結果，頁面會自動更新，請勿重複付款。",
       offline: "網路已中斷，恢復連線後會自動重新整理訂單狀態。",
       online: "網路已恢復，正在重新整理訂單狀態…",
-      checking: "正在查詢付款結果…",
+      checking: "正在查詢付款結果，請勿重複付款。",
       queryIncompleteOrder:
         "本次查詢未完成，頁面會繼續自動重新整理，請勿重複付款。",
       queryIncompleteMissing: "暫時無法取得訂單，頁面會繼續自動重新整理。",
       rateLimited: "查詢過於頻繁，請稍候，頁面會自動重新整理。",
       refreshUnavailable: "訂單狀態暫時無法重新整理，目前顯示的是上次取得的結果。",
       queueWaiting: (seconds) =>
-        `正在排隊查詢，約 ${seconds} 秒後自動重新整理，請稍候。`,
-      scanning: "正在查詢付款紀錄，請稍候…",
-      reconciling: "正在確認付款結果，請稍候…",
+        `正在排隊查詢，約 ${seconds} 秒後再次查帳，請勿重複付款。`,
+      waitingForCoverage: "帳單還沒同步，稍後會自動核對，請勿重複付款。",
+      scanning: "正在查詢付款紀錄，請勿重複付款。",
+      reconciling: "正在確認付款結果，請勿重複付款。",
       notFoundCompleted:
-        "暫未查到付款，支付寶入帳可能有幾秒延遲，頁面會自動重新整理，請勿重複付款。",
-      notFoundFailed:
-        "暫未查到付款或同步稍有延遲，頁面會自動重新整理，請勿重複付款。",
+        "暫未查到付款。若支付寶已扣款，請等待自動更新或聯繫商家核對，勿重複付款。",
+      verificationFailed:
+        "本次查帳失敗，付款結果尚不確定。頁面會自動重新整理，請勿重複付款。",
       syncing: "付款結果同步中，頁面會自動重新整理，請勿重複付款。",
       queryFailedOrder: "查詢暫時失敗，頁面會繼續自動重新整理，請勿重複付款。",
       refreshTimeout: "重新整理逾時，頁面會自動重試。",
@@ -597,7 +639,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       notFoundTitle: "收銀台不存在",
       notFoundDetail: "付款連結可能已失效或不完整，請向商家取得新的付款連結。",
       rateLimitedTitle: "請求過於頻繁，請稍後重試",
-      rateLimitedDetail: "請等待片刻後手動重新載入。若仍受限，請稍後再試。",
+      rateLimitedDetail: "請稍後重新載入頁面。",
       reload: "重新載入頁面",
     },
     preview: {
@@ -609,7 +651,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
   en: {
     states: {
       UNPAID: { badge: "Awaiting payment", heading: "Pay with Alipay", detail: "" },
-      CONFIRMED: { badge: "Paid", heading: "Payment confirmed", detail: "" },
+      CONFIRMED: { badge: "Paid", heading: "Payment confirmed", detail: "Payment received. If the merchant hasn’t updated your order yet, refresh it on their site. Do not pay again." },
       DISPUTED: {
         badge: "Under review",
         heading: "Payment under review",
@@ -618,7 +660,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       CLOSED: {
         badge: "Closed",
         heading: "Order closed",
-        detail: "This order is closed and no longer accepts payment.",
+        detail: "Do not pay again. If you were charged, contact the merchant.",
       },
       EXPIRED: {
         badge: "Expired",
@@ -634,12 +676,12 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       RATE_LIMITED: {
         badge: "Retrying soon",
         heading: "Too many requests",
-        detail: "Please wait a moment while this page reloads automatically.",
+        detail: "",
       },
       UNAVAILABLE: {
         badge: "Unavailable",
         heading: "Checkout temporarily unavailable",
-        detail: "Please do not pay yet. This page will reload automatically once service resumes.",
+        detail: "Do not pay yet. This page will reload automatically.",
       },
     },
     pageTitle: (subject, systemName) => `${subject} | ${systemName} Checkout`,
@@ -656,7 +698,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
     amountLabels: {
       payable: "Amount due",
       paid: "Amount paid",
-      order: "Order amount",
+      order: "Original price",
     },
     copyAmountAria: (formatted) => `Amount due ${formatted}, click to copy`,
     copyAmountTitle: "Click to copy payable amount",
@@ -672,18 +714,22 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       returnMerchantResolve: "Return to merchant",
       openAlipay: "Open Alipay",
       queryOpen: "I've paid, check status",
+      reviewPayment: "Payment status",
+      resumePayment: "Not paid yet? Show QR code",
       queryTerminal: "Refresh payment status",
+      queryDisputed: "Refresh review status",
+      queryClosed: "Already paid? Refresh",
       retryOrder: "Retry loading order",
       reloadPage: "Refresh page",
     },
     qr: {
-      triggerAria: "Enlarge Alipay QR code (right-click to copy or save)",
-      triggerTitle: "Click to enlarge; right-click to copy or save",
+      triggerAria: "Enlarge Alipay QR code",
+      triggerTitle: "Click to enlarge QR code",
       alt: "Alipay payment QR code for this order",
       dialogTitle: "Payment QR code",
       dialogCloseAria: "Close QR code",
       dialogAlt: "Enlarged Alipay payment QR code",
-      dialogDescription: "Pay this exact amount. Do not alter the amount or pay twice.",
+      dialogDescription: "Pay this exact amount only once.",
       zoom: "Enlarge QR",
       copy: "Copy QR",
       copied: "Copied",
@@ -693,7 +739,7 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       saveSuccess: "QR download started. Scan it from your album in Alipay.",
       saveFailed: "Unable to save QR image. Try again or take a screenshot.",
       copySuccess: "QR image copied to clipboard.",
-      copyFailed: "Unable to copy QR image. Click Save QR or take a screenshot.",
+      copyFailed: "Copy failed. Save the QR code or take a screenshot.",
       copyUnsupported: "Your browser cannot copy images directly. Click Save QR or take a screenshot.",
     },
     alipayLaunch: {
@@ -703,8 +749,8 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
         `Opening Alipay. Pay the exact amount ${amount}, or save the QR code if it doesn't open.`,
       launchingCopied: (amount) =>
         `Copied ${amount} and opening Alipay. Save the QR code if it doesn't open.`,
-      unavailable: "Unable to fetch the Alipay launch link. Save the QR code to scan.",
-      unsupported: "Direct Alipay launch is unavailable for this order. Save the QR code to scan.",
+      unavailable: "Could not open Alipay. Save the QR code and scan it in Alipay.",
+      unsupported: "This order cannot open Alipay directly. Save the QR code and scan it in Alipay.",
     },
     instructions: {
       desktop: (amount) =>
@@ -712,19 +758,28 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       mobileLaunch: (amount) =>
         `Tap "Open Alipay" or scan to pay the exact amount ${amount}.`,
       mobileScan: (amount) =>
-        `Tap the QR code to save and scan in Alipay for the exact amount ${amount}.`,
+        `Save the QR code and scan in Alipay for the exact amount ${amount}.`,
     },
     summary: {
       regionLabel: "Order summary",
       heading: "Order summary",
+      paymentHeading: "Payment details",
       product: "Item",
       merchantOrderNo: "Order number",
       originalAmount: "Subtotal",
-      adjustment: "Matching adjustment",
+      adjustment: "Order matching amount",
       actualPayable: "Total due",
       refundFullTitle: "Full refund recorded",
       refundPartialTitle: "Partial refund recorded",
       refundDetail: "Contact the merchant for refund amount and settlement details.",
+      highlightsHeading: "Included & Notes",
+      faqHeading: "FAQ",
+      supportQrTrigger: "Contact support QR",
+      supportQrTitle: "Contact Support",
+      supportQrHint: "Scan or save the code to contact support.",
+      standeeHeader: "Scan with Alipay",
+      standeeFooter: "Pay the exact amount shown above",
+      confirmedGuideCta: "Continue",
     },
     helpDefaultLabel: "Merchant help",
     localeSwitcher: {
@@ -742,20 +797,21 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       stillChecking: "Still checking your payment. This page updates automatically; do not pay again.",
       offline: "You are offline. Order status will refresh automatically once reconnected.",
       online: "Back online. Refreshing order status…",
-      checking: "Checking payment status…",
+      checking: "Checking payment status. Do not pay again.",
       queryIncompleteOrder:
         "Status check did not complete. Automatic refresh continues; do not pay again.",
       queryIncompleteMissing: "Unable to load order right now. Retrying automatically.",
       rateLimited: "Checking too frequently. Please wait for automatic refresh.",
       refreshUnavailable: "Unable to refresh order status. Showing the last known result.",
       queueWaiting: (seconds) =>
-        `Queued for verification. Refreshing in about ${seconds}s…`,
-      scanning: "Checking payment records…",
-      reconciling: "Confirming payment result…",
+        `Verification queued. Checking in about ${seconds}s. Do not pay again.`,
+      waitingForCoverage: "Waiting for Alipay records. We’ll check automatically. Do not pay again.",
+      scanning: "Checking payment records. Do not pay again.",
+      reconciling: "Matching payment records to your order. Do not pay again.",
       notFoundCompleted:
-        "Payment not detected yet. Alipay settlement can take a few seconds; do not pay again.",
-      notFoundFailed:
-        "Payment not detected yet or sync is delayed. Automatic refresh continues; do not pay again.",
+        "No matching payment found yet. If Alipay charged you, wait for an update or contact the merchant. Do not pay again.",
+      verificationFailed:
+        "Unable to check Alipay records. Your payment status is unknown. Automatic refresh continues. Do not pay again.",
       syncing: "Syncing payment status automatically. Do not pay again.",
       queryFailedOrder: "Status check failed. Automatic refresh continues; do not pay again.",
       refreshTimeout: "Refresh timed out. Retrying automatically.",

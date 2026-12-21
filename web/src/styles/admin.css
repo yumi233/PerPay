@@ -1,0 +1,764 @@
+/* PerPay Admin — Architectural monochrome styling, CSP-safe motion,
+   admin sign-in and isolated checkout preview tokens.
+   NOTE: Never use color-mix(in oklch, ...) — stick to oklab or OKLCH literals. */
+
+/* The admin lists reserve a scrollbar gutter. Let the sign-in background
+   reach both edges when the page fits without a scrollbar. */
+html:has([data-admin-auth]) {
+  scrollbar-gutter: auto;
+}
+
+/* Use the same date / amount and counts layout for daily rows and the total.
+   The table wrapper can still scroll if unusually long numbers need more room. */
+@container daily (width < 18rem) {
+  .overview-daily,
+  .overview-daily > :is(thead, tbody, tfoot) {
+    display: block;
+    min-width: max-content;
+  }
+  .overview-daily tr {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    align-items: baseline;
+    height: auto;
+    padding-block: .375rem;
+    row-gap: .125rem;
+  }
+  .overview-daily :is(th, td) {
+    height: auto;
+    padding-block: 0;
+  }
+  .overview-daily th {
+    position: static;
+    box-shadow: none;
+  }
+  .overview-daily th:is(:nth-child(2), :nth-child(3)) {
+    display: none;
+  }
+  .overview-daily td:nth-child(2) {
+    text-align: left;
+  }
+  .overview-daily td:nth-child(4) {
+    grid-area: 1 / 2;
+  }
+}
+
+[data-admin-auth] {
+  background: radial-gradient(ellipse at center, var(--background) 25%, color-mix(in oklab, var(--muted) 60%, var(--background)));
+}
+
+[data-admin-auth] > svg {
+  opacity: .09;
+}
+
+@media (max-aspect-ratio: 4/5) {
+  [data-admin-auth] > svg {
+    width: 100svh;
+    height: 100vw;
+    inset: 50% auto auto 50%;
+    translate: -50% -50%;
+    rotate: 90deg;
+  }
+}
+
+@media (forced-colors: active) {
+  [data-admin-auth] > svg {
+    display: none;
+  }
+}
+
+[data-admin-auth] > [data-slot="card"] {
+  position: relative;
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent),
+    0 3px 8px rgb(0 0 0 / 4%),
+    0 18px 60px rgb(0 0 0 / 8%);
+}
+
+[data-admin-auth] [data-slot="input-group"]:has(input:focus-visible:not([aria-invalid="true"])),
+[data-admin-auth] [data-slot="input"]:focus-visible:not([aria-invalid="true"]) {
+  border-color: color-mix(in oklab, var(--foreground) 55%, var(--card));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--foreground) 7%, transparent);
+}
+
+@supports (interpolate-size: allow-keywords) {
+  :root {
+    interpolate-size: allow-keywords;
+  }
+}
+
+/* ── Keyframes (CSP-safe pure CSS) ───────────────────────────────────────── */
+@keyframes admin-panel-in {
+  from {
+    opacity: 0;
+    translate: 0 5px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@keyframes admin-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes admin-icon-pop {
+  0% {
+    scale: 0.72;
+    opacity: 0.4;
+  }
+  100% {
+    scale: 1;
+    opacity: 1;
+  }
+}
+
+@keyframes admin-status-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    scale: 1;
+  }
+  50% {
+    opacity: 0.42;
+    scale: 0.82;
+  }
+}
+
+@keyframes admin-indeterminate {
+  0% {
+    translate: -100% 0;
+    scale: 0.32 1;
+  }
+  50% {
+    translate: 70% 0;
+    scale: 0.54 1;
+  }
+  100% {
+    translate: 260% 0;
+    scale: 0.32 1;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Use `backwards` so completed animations revert `translate`/`clip-path` to `none`
+     and NEVER create a permanent containing block trapping `position: fixed`. */
+  .admin-panel-enter {
+    animation: admin-panel-in var(--motion-base) var(--motion-ease-enter) backwards;
+  }
+  .admin-fade-enter {
+    animation: admin-fade-in var(--motion-fast) var(--motion-ease-enter) backwards;
+  }
+  .admin-icon-pop,
+  svg[data-copy-feedback] {
+    animation: admin-icon-pop var(--motion-base) var(--motion-ease-enter) backwards;
+  }
+  .admin-status-pulse {
+    animation: admin-status-breathe 2.2s ease-in-out infinite;
+  }
+}
+
+/* Slim indeterminate top progress hairline */
+.admin-progress-line {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  background-color: color-mix(in oklab, var(--foreground) 6%, transparent);
+}
+.admin-progress-line::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 42%;
+  border-radius: 9999px;
+  background-color: var(--foreground);
+  animation: admin-indeterminate 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .admin-progress-line::after {
+    width: 100%;
+    opacity: 0.35;
+    animation: none;
+  }
+}
+
+/* ── CSP-safe CSS variables & bottom bar coordination ────────────────────── */
+:root {
+  --admin-sidebar-width: calc(var(--spacing) * 64);
+  --admin-sidebar-icon-width: 3rem;
+  --admin-mobile-nav-height: 0px;
+  --admin-sidebar-offset: 0px;
+  --admin-dirty-bar-offset: 0px;
+  --admin-bottom-bar-height: 0px;
+}
+
+@media (width >= 90rem) {
+  :root {
+    --admin-sidebar-width: calc(var(--spacing) * 68);
+  }
+}
+
+[data-slot="sidebar-wrapper"] {
+  --sidebar-width: var(--admin-sidebar-width);
+  --sidebar-width-icon: var(--admin-sidebar-icon-width);
+  --header-height: calc(var(--spacing) * 12);
+}
+
+html:has(#root) {
+  scroll-padding-top: calc(var(--header-height, 3rem) + 0.75rem);
+  scroll-padding-bottom: calc(
+    1.25rem + var(--admin-mobile-nav-height) + var(--admin-bottom-bar-height) +
+      var(--admin-dirty-bar-offset) + env(safe-area-inset-bottom, 0px)
+  );
+}
+
+@media (width < 48rem) {
+  :root:has([data-mobile-bottom-nav]) {
+    --admin-mobile-nav-height: 3.5rem;
+  }
+}
+
+@media (width >= 48rem) {
+  :root:has([data-slot="sidebar"][data-state="expanded"]) {
+    --admin-sidebar-offset: var(--admin-sidebar-width);
+  }
+  :root:has([data-slot="sidebar"][data-collapsible="icon"]) {
+    --admin-sidebar-offset: var(--admin-sidebar-icon-width);
+  }
+  :root:has([data-slot="sidebar"][data-collapsible="offcanvas"]) {
+    --admin-sidebar-offset: 0px;
+  }
+}
+
+:root[data-dirty-bar="true"] {
+  --admin-dirty-bar-offset: 5.5rem;
+}
+
+:root[data-selection-bar="true"] {
+  --admin-bottom-bar-height: 6.5rem;
+}
+
+@media (width >= 40rem) {
+  :root[data-selection-bar="true"] {
+    --admin-bottom-bar-height: 4.75rem;
+  }
+}
+
+/* Crisp numeral & font feature tuning across admin shell */
+#root {
+  min-height: 100dvh;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+@layer components {
+  /* Quiet checkout-style inline copy trigger (dotted underline on hover) */
+  .admin-copy-inline {
+    text-decoration: underline;
+    text-decoration-style: dotted;
+    text-decoration-color: transparent;
+    text-underline-offset: 0.22em;
+    text-decoration-thickness: 1px;
+    transition:
+      color var(--motion-fast) ease,
+      background-color var(--motion-fast) ease,
+      box-shadow var(--motion-fast) ease,
+      text-decoration-color var(--motion-fast) ease;
+  }
+  @media (hover: hover) {
+    .admin-copy-inline:hover {
+      text-decoration-color: color-mix(in oklab, var(--foreground) 38%, transparent);
+    }
+  }
+}
+
+/* Horizontal scroll rails: hidden scrollbar + modern CSS scroll-driven edge-fade
+   masks (with IntersectionObserver `.is-fade-start`/`.is-fade-end` fallback). */
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes admin-reveal-fade-start {
+  to {
+    --fade-start: var(--fade-size);
+  }
+}
+
+@keyframes admin-hide-fade-end {
+  from {
+    --fade-end: var(--fade-size);
+  }
+}
+
+.admin-scroll-fade {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  scroll-padding-inline: 1.5rem;
+  --fade-size: 1.5rem;
+  transition: --fade-start 160ms ease, --fade-end 160ms ease;
+}
+.admin-scroll-fade::-webkit-scrollbar {
+  display: none;
+}
+.admin-scroll-fade.is-fade-start {
+  --fade-start: var(--fade-size);
+}
+.admin-scroll-fade.is-fade-end {
+  --fade-end: var(--fade-size);
+}
+@supports (mask-image: linear-gradient(to right, transparent, black)) {
+  .admin-scroll-fade {
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      black var(--fade-start),
+      black calc(100% - var(--fade-end)),
+      transparent
+    );
+  }
+}
+@supports (animation-timeline: scroll(self inline)) {
+  .admin-scroll-fade {
+    animation:
+      admin-reveal-fade-start 1ms linear both,
+      admin-hide-fade-end 1ms linear both;
+    animation-timeline: scroll(self inline);
+    animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
+  }
+}
+
+/* Keep both inbox panes native. The transparent border leaves a wider drag target. */
+@media (hover: hover) and (pointer: fine) and (forced-colors: none) {
+  .work-items-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--foreground) 24%, transparent) transparent;
+  }
+
+  @supports selector(::-webkit-scrollbar) {
+    .work-items-scroll {
+      scrollbar-width: auto;
+      scrollbar-color: auto;
+    }
+
+    .work-items-scroll::-webkit-scrollbar {
+      width: 12px;
+      background: transparent;
+    }
+
+    .work-items-scroll::-webkit-scrollbar-button {
+      display: none;
+    }
+
+    .work-items-scroll::-webkit-scrollbar-thumb {
+      min-height: 32px;
+      border: 4px solid transparent;
+      border-radius: 999px;
+      background: color-mix(in oklab, var(--foreground) 22%, transparent) padding-box;
+    }
+
+    .work-items-scroll::-webkit-scrollbar-thumb:hover {
+      border-inline-width: 3px;
+      background-color: color-mix(in oklab, var(--foreground) 38%, transparent);
+    }
+
+    .work-items-scroll::-webkit-scrollbar-thumb:active {
+      background-color: color-mix(in oklab, var(--foreground) 52%, transparent);
+    }
+  }
+}
+
+/* Vertical scroll fade for tall popovers (e.g., workspace switcher list) */
+@property --vfade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --vfade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes admin-reveal-vfade-start {
+  to {
+    --vfade-start: 1.25rem;
+  }
+}
+@keyframes admin-hide-vfade-end {
+  from {
+    --vfade-end: 1.25rem;
+  }
+}
+@supports (animation-timeline: scroll(self block)) and (mask-image: linear-gradient(to bottom, transparent, black)) {
+  .admin-vscroll-fade {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent,
+      black var(--vfade-start),
+      black calc(100% - var(--vfade-end)),
+      transparent
+    );
+    animation:
+      admin-reveal-vfade-start 1ms linear both,
+      admin-hide-vfade-end 1ms linear both;
+    animation-timeline: scroll(self block);
+    animation-range: 0 1.25rem, calc(100% - 1.25rem) 100%;
+  }
+}
+
+@layer components {
+  /* Tactile architectural surface refinement (solid opaque backgrounds stay intact for WCAG AA) */
+  .admin-card-interactive {
+    transition:
+      border-color var(--motion-fast) var(--motion-ease-move),
+      box-shadow var(--motion-fast) var(--motion-ease-move),
+      background-color var(--motion-fast) var(--motion-ease-move);
+  }
+  @media (hover: hover) {
+    .admin-card-interactive:hover {
+      border-color: color-mix(in oklab, var(--foreground) 22%, var(--border));
+      box-shadow: 0 2px 10px -2px color-mix(in oklab, var(--foreground) 7%, transparent);
+    }
+  }
+  .admin-surface-elevated {
+    box-shadow:
+      0 1px 2px oklch(0.145 0 0 / 6%),
+      0 12px 32px -10px oklch(0.145 0 0 / 16%);
+  }
+  .dark .admin-surface-elevated {
+    box-shadow:
+      inset 0 1px 0 oklch(1 0 0 / 5%),
+      0 8px 28px -8px oklch(0 0 0 / 60%);
+  }
+}
+
+@layer components {
+  /* Floating bar smooth entry & exit using @starting-style when motion is allowed */
+  @media (prefers-reduced-motion: no-preference) {
+    .admin-float-enter {
+      transition:
+        opacity var(--motion-base) var(--motion-ease-enter),
+        translate var(--motion-base) var(--motion-ease-enter);
+      @starting-style {
+        opacity: 0;
+        translate: 0 10px;
+      }
+    }
+    .admin-float-enter[data-state="closed"] {
+      transition:
+        opacity var(--motion-fast) var(--motion-ease-exit),
+        translate var(--motion-fast) var(--motion-ease-exit);
+    }
+  }
+}
+
+/* CSP-safe JSON syntax highlighting tokens (>= 4.5:1 WCAG AA on card & muted) */
+:root {
+  --code-key: oklch(0.27 0.05 255);
+  --code-str: oklch(0.41 0.11 160);
+  --code-num: oklch(0.43 0.12 58);
+  --code-bool: oklch(0.44 0.15 280);
+}
+.dark {
+  --code-key: oklch(0.88 0.06 245);
+  --code-str: oklch(0.82 0.12 160);
+  --code-num: oklch(0.84 0.12 75);
+  --code-bool: oklch(0.81 0.13 285);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --code-key: oklch(0.88 0.06 245);
+    --code-str: oklch(0.82 0.12 160);
+    --code-num: oklch(0.84 0.12 75);
+    --code-bool: oklch(0.81 0.13 285);
+  }
+}
+.code-tok-key {
+  color: var(--code-key);
+  font-weight: 500;
+}
+.code-tok-str {
+  color: var(--code-str);
+}
+.code-tok-num {
+  color: var(--code-num);
+}
+.code-tok-bool {
+  color: var(--code-bool);
+  font-weight: 500;
+}
+.code-tok-null,
+.code-tok-punct {
+  color: var(--muted-foreground);
+}
+
+/* ── Subtle dot pattern for checkout preview stage backdrop ──────────────── */
+.checkout-preview-stage,
+.admin-stage-dots {
+  background-image: radial-gradient(
+    color-mix(in oklab, var(--foreground) 9%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 16px 16px;
+}
+
+/* Native <input type="color"> clean swatch appearance (zero inline styles). */
+.checkout-color-input {
+  -webkit-appearance: none;
+  appearance: none;
+}
+.checkout-color-input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.checkout-color-input::-webkit-color-swatch {
+  border: 1px solid color-mix(in oklab, var(--foreground) 15%, transparent);
+  border-radius: 4px;
+}
+.checkout-color-input::-moz-color-swatch {
+  border: 1px solid color-mix(in oklab, var(--foreground) 15%, transparent);
+  border-radius: 4px;
+}
+
+/* Swatch dots for accent selector (CSP-safe static CSS, light & dark calibrated) */
+[data-accent-swatch="default"] {
+  background: conic-gradient(
+    from 135deg,
+    var(--foreground) 0deg 180deg,
+    var(--background) 180deg 360deg
+  );
+}
+[data-accent-swatch="alipay"] {
+  background-color: oklch(0.52 0.18 247);
+}
+[data-accent-swatch="emerald"] {
+  background-color: oklch(0.49 0.14 160);
+}
+[data-accent-swatch="indigo"] {
+  background-color: oklch(0.50 0.18 265);
+}
+[data-accent-swatch="violet"] {
+  background-color: oklch(0.52 0.19 292);
+}
+[data-accent-swatch="rose"] {
+  background-color: oklch(0.53 0.19 14);
+}
+[data-accent-swatch="amber"] {
+  background-color: oklch(0.58 0.15 68);
+}
+.dark [data-accent-swatch="alipay"] {
+  background-color: oklch(0.72 0.15 247);
+}
+.dark [data-accent-swatch="emerald"] {
+  background-color: oklch(0.75 0.14 160);
+}
+.dark [data-accent-swatch="indigo"] {
+  background-color: oklch(0.74 0.145 265);
+}
+.dark [data-accent-swatch="violet"] {
+  background-color: oklch(0.74 0.15 292);
+}
+.dark [data-accent-swatch="rose"] {
+  background-color: oklch(0.74 0.155 14);
+}
+.dark [data-accent-swatch="amber"] {
+  background-color: oklch(0.79 0.14 75);
+}
+
+html:has([data-checkout-studio]) {
+  scrollbar-gutter: auto;
+}
+
+/* ── Studio v2: CSP-safe Auto-Fit Canvas Scaling (0 inline styles) ───────── */
+.studio-canvas-scaler {
+  position: relative;
+  flex-shrink: 0;
+  width: calc(var(--studio-frame-w, 1280px) * var(--studio-scale, 1));
+  height: calc(var(--studio-frame-h, 860px) * var(--studio-scale, 1));
+  transition: width 160ms ease, height 160ms ease;
+}
+.studio-canvas-scaler[data-viewport="desktop"] {
+  --studio-frame-w: 1280px;
+  --studio-frame-h: 860px;
+}
+.studio-canvas-scaler[data-viewport="tablet"] {
+  --studio-frame-w: 820px;
+  --studio-frame-h: 920px;
+}
+.studio-canvas-scaler[data-viewport="mobile"] {
+  --studio-frame-w: 406px;
+  --studio-frame-h: 884px;
+}
+.checkout-studio-viewport-wrap[data-fullscreen] .studio-canvas-scaler {
+  overflow: clip;
+}
+.checkout-studio-viewport-wrap[data-fullscreen] .studio-canvas-scaler[data-viewport="mobile"] {
+  --studio-frame-w: 390px;
+  --studio-frame-h: 844px;
+}
+.studio-canvas-frame {
+  width: var(--studio-frame-w, 1280px);
+  height: var(--studio-frame-h, 860px);
+  transform: scale(var(--studio-scale, 1));
+  transform-origin: top left;
+  transition: transform 160ms ease;
+}
+[data-studio-scale="20"] { --studio-scale: 0.2; }
+[data-studio-scale="22"] { --studio-scale: 0.22; }
+[data-studio-scale="24"] { --studio-scale: 0.24; }
+[data-studio-scale="26"] { --studio-scale: 0.26; }
+[data-studio-scale="28"] { --studio-scale: 0.28; }
+[data-studio-scale="30"] { --studio-scale: 0.3; }
+[data-studio-scale="32"] { --studio-scale: 0.32; }
+[data-studio-scale="34"] { --studio-scale: 0.34; }
+[data-studio-scale="36"] { --studio-scale: 0.36; }
+[data-studio-scale="38"] { --studio-scale: 0.38; }
+[data-studio-scale="40"] { --studio-scale: 0.4; }
+[data-studio-scale="42"] { --studio-scale: 0.42; }
+[data-studio-scale="44"] { --studio-scale: 0.44; }
+[data-studio-scale="46"] { --studio-scale: 0.46; }
+[data-studio-scale="48"] { --studio-scale: 0.48; }
+[data-studio-scale="50"] { --studio-scale: 0.5; }
+[data-studio-scale="52"] { --studio-scale: 0.52; }
+[data-studio-scale="54"] { --studio-scale: 0.54; }
+[data-studio-scale="56"] { --studio-scale: 0.56; }
+[data-studio-scale="58"] { --studio-scale: 0.58; }
+[data-studio-scale="60"] { --studio-scale: 0.6; }
+[data-studio-scale="62"] { --studio-scale: 0.62; }
+[data-studio-scale="64"] { --studio-scale: 0.64; }
+[data-studio-scale="66"] { --studio-scale: 0.66; }
+[data-studio-scale="68"] { --studio-scale: 0.68; }
+[data-studio-scale="70"] { --studio-scale: 0.7; }
+[data-studio-scale="72"] { --studio-scale: 0.72; }
+[data-studio-scale="74"] { --studio-scale: 0.74; }
+[data-studio-scale="76"] { --studio-scale: 0.76; }
+[data-studio-scale="78"] { --studio-scale: 0.78; }
+[data-studio-scale="80"] { --studio-scale: 0.8; }
+[data-studio-scale="82"] { --studio-scale: 0.82; }
+[data-studio-scale="84"] { --studio-scale: 0.84; }
+[data-studio-scale="86"] { --studio-scale: 0.86; }
+[data-studio-scale="88"] { --studio-scale: 0.88; }
+[data-studio-scale="90"] { --studio-scale: 0.9; }
+[data-studio-scale="92"] { --studio-scale: 0.92; }
+[data-studio-scale="94"] { --studio-scale: 0.94; }
+[data-studio-scale="96"] { --studio-scale: 0.96; }
+[data-studio-scale="98"] { --studio-scale: 0.98; }
+[data-studio-scale="100"] { --studio-scale: 1; }
+
+/* Studio v2 Drag-and-Drop Block Composer */
+.studio-drag-handle {
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.studio-drag-handle:active,
+[data-studio-dragging="true"] .studio-drag-handle {
+  cursor: grabbing;
+}
+.studio-block-row {
+  position: relative;
+  transition: transform 140ms ease, box-shadow 140ms ease, opacity 140ms ease, border-color 140ms ease;
+}
+.studio-block-row[data-dragging="true"] {
+  opacity: 0.45;
+  border-color: var(--foreground);
+}
+.studio-block-row[data-drop-position="before"]::before,
+.studio-block-row[data-drop-position="after"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 9999px;
+  background-color: var(--primary);
+  pointer-events: none;
+}
+.studio-block-row[data-drop-position="before"]::before {
+  top: -4px;
+}
+.studio-block-row[data-drop-position="after"]::after {
+  bottom: -4px;
+}
+
+/* Keep the most recent detail on the left. Keep older records mounted
+   so revealing a previous column preserves its disclosures and scroll position. */
+.detail-stack {
+  --detail-width: min(540px, 100vw);
+}
+
+.detail-stack > [data-detail-pane] {
+  width: var(--detail-width);
+}
+
+.detail-stack > [data-detail-pane]:not([data-active]) {
+  background-color: var(--card);
+}
+
+.detail-stack > [data-detail-pane]:not([data-active]) [inert] {
+  opacity: .85;
+}
+
+/* Preserve the column's geometry and reading position in comparison mode. */
+.detail-stack > [data-detail-pane]:not([data-active]) [inert] :is(
+  [data-slot="button"]:not(.admin-copy-inline),
+  [data-slot="dropdown-menu-trigger"]
+) {
+  visibility: hidden;
+}
+
+.detail-stack-wide > [data-detail-pane]:only-child {
+  width: min(672px, 100vw);
+}
+
+@media (1024px <= width < 1700px) {
+  .detail-stack {
+    --detail-width: min(540px, (100vw - 80px) / 2);
+  }
+}
+
+@media (width < 1024px) {
+  .detail-stack > [data-detail-pane]:nth-last-child(n+2) {
+    display: none;
+  }
+}
+
+@media (width < 1700px) {
+  .detail-stack > [data-detail-pane]:nth-last-child(n+3) {
+    display: none;
+  }
+}
+
+.detail-stack > [data-detail-pane]:nth-last-child(n+4) {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .detail-stack > [data-detail-pane]:not(:first-child) {
+    animation: detail-open var(--motion-base) var(--motion-ease-enter) backwards;
+  }
+
+  @keyframes detail-open {
+    from {
+      translate: 100% 0;
+      clip-path: inset(0 100% 0 0);
+    }
+    to {
+      translate: 0 0;
+      clip-path: inset(0);
+    }
+  }
+}

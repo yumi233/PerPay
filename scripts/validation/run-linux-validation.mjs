@@ -12,18 +12,23 @@ import { DATABASE_COMPATIBILITY } from "../../src/version.ts";
 const scripts = dirname(fileURLToPath(import.meta.url));
 const owner = "perpay-linux-upgrade-validation";
 const candidateSchema = DATABASE_COMPATIBILITY.maximum;
-const scenarios = ["payment-before-commit", "payment-after-commit", "webhook-after-claim", "webhook-before-ack-commit",
-  "spool-after-publish", "spool-before-import-commit", "spool-after-import-commit"];
+const scenarios = ["payment-before-commit", "payment-after-commit", "webhook-after-claim", "webhook-before-ack-commit"];
 const options = Object.fromEntries(process.argv.slice(2).map(argument => {
   const match = /^--([a-z][a-z0-9-]*)=(.+)$/.exec(argument);
   assert.ok(match, "Use --name=value options"); return [match[1], match[2]];
 }));
-for (const key of Object.keys(options)) assert.ok(["rc1-image", "candidate-image", "output", "phase", "scenarios"].includes(key), "Unknown option");
+for (const key of Object.keys(options)) assert.ok(["baseline-image", "baseline-version", "candidate-image", "output", "phase", "scenarios"].includes(key), "Unknown option");
+const baselineRevisions = {
+  "1.1.0": "0580b8642ea2cb872269b90acfdbb925550e4d78",
+  "1.1.1": "5b36f1aaae0a30fe264a3932fcb0333b93970682",
+};
+const baselineVersion = options["baseline-version"] ?? "1.1.0";
+assert.ok(Object.hasOwn(baselineRevisions, baselineVersion), "Unsupported baseline version");
 const phase = options.phase ?? "all";
 assert.ok(["all", "upgrade", "recovery", "storage"].includes(phase), "Unknown phase");
 const selectedScenarios = options.scenarios?.split(",") ?? scenarios;
 assert.ok(selectedScenarios.length && selectedScenarios.every(value => scenarios.includes(value)), "Unknown scenario");
-assert.ok(options["candidate-image"] && (phase === "recovery" || options["rc1-image"]), "Provide prebuilt image names");
+assert.ok(options["candidate-image"] && (phase === "recovery" || options["baseline-image"]), "Provide prebuilt image names");
 const runId = "perpay-validation-" + new Date().toISOString().replace(/\D/g, "").slice(0, 14) + "-" + randomUUID().slice(0, 8);
 const output = resolve(options.output ?? ".scratch/linux-validation", runId);
 mkdirSync(output, { recursive: true });
@@ -59,7 +64,18 @@ async function image(name, expectedVersion, expectedRevision) {
   assert.equal(data.Config.Labels?.["org.opencontainers.image.version"], expectedVersion);
   assert.match(data.Config.Labels?.["org.opencontainers.image.revision"] ?? "", /^[a-f0-9]{40}$/);
   if (expectedRevision) assert.equal(data.Config.Labels["org.opencontainers.image.revision"], expectedRevision);
-  return { id: data.Id, version: expectedVersion, revision: data.Config.Labels["org.opencontainers.image.revision"], architecture: data.Architecture };
+  // An image ID identifies the config. Only a pinned reference tells us which
+  // manifest the caller selected when several digests share that config.
+  assert.match(data.Id, /^sha256:[a-f0-9]{64}$/);
+  let manifestDigest = null;
+  if (name.includes("@")) {
+    assert.match(name, /^[^@]+@sha256:[a-f0-9]{64}$/, "Invalid image digest reference");
+    const canonical = name.replace(/:[^/:@]+@/, "@"); // RepoDigests omits an optional tag.
+    assert.ok(data.RepoDigests?.includes(canonical), "Requested digest is missing from the inspected image");
+    manifestDigest = name.split("@")[1];
+  }
+  return { reference: name, manifestDigest, id: data.Id, version: expectedVersion,
+    revision: data.Config.Labels["org.opencontainers.image.revision"], architecture: data.Architecture };
 }
 const labels = ["--label", `com.perpay.validation.owner=${owner}`, "--label", `com.perpay.validation.run=${runId}`];
 async function group(suffix, scenario) {
@@ -106,6 +122,7 @@ async function run(imageId, volumes, suffix, command, { initialize = false, deta
   resources.containers.push(name); persist();
   const result = await docker([...args, imageId, ...command]);
   const inspected = JSON.parse((await docker(["inspect", name])).stdout)[0];
+  assert.equal(inspected.Image, imageId, "Container does not use the inspected image ID");
   assert.equal(inspected.HostConfig.NetworkMode, "none");
   assert.equal(inspected.HostConfig.ReadonlyRootfs, true);
   assert.equal(inspected.HostConfig.Tmpfs["/tmp"], report.tmpfs[role === "fixture" ? "app" : role].split(":")[1]);
@@ -177,10 +194,10 @@ async function application(imageId, volumes, label, checkpoint) {
 }
 async function upgrade() {
   const volumes = await group("upgrade");
-  const rc1 = report.images.rc1.id, candidate = report.images.candidate.id;
-  await fixture(rc1, volumes, "rc1-seed", "seed");
-  await fixture(rc1, volumes, "rc1-baseline", "verify", "--schema=38", "--checkpoint=base", "--label=rc1-baseline");
-  const before = await backup(rc1, volumes, "backup-schema38");
+  const baseline = report.images.baseline.id, candidate = report.images.candidate.id;
+  await fixture(baseline, volumes, "v1-1-seed", "seed");
+  await fixture(baseline, volumes, "v1-1-baseline", "verify", "--schema=52", "--checkpoint=base", "--label=v1-1-baseline");
+  const before = await backup(baseline, volumes, "backup-schema52");
   // Validate unchanged rows before starting workers that may legitimately advance them.
   await fixture(candidate, volumes, `upgrade-schema${candidateSchema}`, "verify", `--schema=${candidateSchema}`, "--checkpoint=base", "--label=upgraded");
   await fixture(candidate, volumes, `new-schema${candidateSchema}-business`, "advance");
@@ -193,13 +210,13 @@ async function upgrade() {
   await restore(candidate, recovered, `restore-schema${candidateSchema}`, current);
   await fixture(candidate, recovered, `verify-restored${candidateSchema}`, "verify", `--schema=${candidateSchema}`, `--label=restored${candidateSchema}`, "--checkpoint=upgraded");
   await application(candidate, recovered, `restored${candidateSchema}`, "upgraded");
-  await restore(candidate, volumes, "restore-schema38", before);
-  await fixture(rc1, volumes, "verify-restored38", "verify", "--schema=38", "--checkpoint=base", "--label=restored38");
-  await application(rc1, volumes, "restored38", "base");
+  await restore(candidate, volumes, "restore-schema52", before);
+  await fixture(baseline, volumes, "verify-restored52", "verify", "--schema=52", "--checkpoint=base", "--label=restored52");
+  await application(baseline, volumes, "restored52", "base");
 }
 async function storage() {
   const volumes = await group("storage");
-  await fixture(report.images.rc1.id, volumes, "rc1-storage-seed", "seed", "--storage-history");
+  await fixture(report.images.baseline.id, volumes, "v1-1-storage-seed", "seed", "--storage-history");
   await fixture(report.images.candidate.id, volumes, `storage-upgrade${candidateSchema}`, "verify", `--schema=${candidateSchema}`, "--checkpoint=base");
   const saved = await backup(report.images.candidate.id, volumes, `storage-backup${candidateSchema}`);
   await restore(report.images.candidate.id, volumes, `storage-restore${candidateSchema}`, saved);
@@ -266,7 +283,7 @@ try {
   }));
   const candidateVersion = JSON.parse(readFileSync(resolve(scripts, "../../package.json"), "utf8")).version;
   report.images.candidate = { ...await image(options["candidate-image"], candidateVersion), schemaVersion: candidateSchema };
-  if (phase !== "recovery") report.images.rc1 = await image(options["rc1-image"], "1.0.0-rc.1", "bb98093409d1da7e245a8d1e93f4de7511714a0d");
+  if (phase !== "recovery") report.images.baseline = await image(options["baseline-image"], baselineVersion, baselineRevisions[baselineVersion]);
   log("run_started", { phase, output });
   if (phase === "storage" || phase === "all") await storage();
   if (phase === "all" || phase === "upgrade") await upgrade();

@@ -4,6 +4,8 @@
 
 单进程 Node.js（Hono + SQLite）承载管理 API、原生支付 API、易支付兼容接口与前端静态/SSR 资源；进程内调度器驱动查账、对账与通知投递，独立备份进程负责定期快照。
 
+接手开发先看[开发原则](../../AGENTS.md)和[版本边界](handoff-and-roadmap.md#版本边界)。当前进度记在 [1.2.0 开发清单](handoff-and-roadmap.md#120-开发清单)，下一代协议和工具见 [2.0.0 路线图](handoff-and-roadmap.md#200-已定方案)。
+
 相关工程文档：[前端开发](../../web/README.md) · [开发验证与回归](ui-verification.md) · [支付宝 SDK 与易支付设计](integration-epay-plan.md) · [术语与字段词典](../glossary.md)
 
 外部文档：[项目说明](../../README.md) · [接口与运维参考](../../USAGE.md)
@@ -27,15 +29,15 @@ npm run demo:preview -- --interactive
 | 变更域 | 源码入口 | 修改前必查不变量 |
 | --- | --- | --- |
 | 启动配置与运行时生命周期 | [main.ts](../../src/main.ts)、[config.ts](../../src/config.ts)、[runtime/](../../src/runtime/) | 配置解析、账号启停与配置重载时对在途任务（in-flight）的取消/排空处理 |
-| 路由、会话与安全边界 | [http/](../../src/http/)、[identity/](../../src/identity/)、[security/](../../src/security/) | OpenAPI 契约、Session + CSRF + IP 白名单校验、站点/账号租户隔离 |
+| 路由、会话与安全边界 | [http/](../../src/http/)、[identity/](../../src/identity/)、[security/](../../src/security/) | OpenAPI 契约、Session + CSRF + IP 白名单校验、`/api/v1/*` 预认证/站点双层限流与防 `client_id` 枚举、站点/账号租户隔离 |
 | 下单与应付金额分配 | [orders/](../../src/orders/)、[order-store.ts](../../src/database/order-store.ts) | 幂等重放（返回原订单或冲突）、应付金额占用与复用冷却、付款截止边界 |
-| 支付宝 SDK 与账本采集 | [infrastructure/alipay/](../../src/infrastructure/alipay/)、[ledger/](../../src/ledger/)、[alipay-accounts/](../../src/alipay-accounts/) | SDK 验签流程、原始响应落库上限、正常查账与历史补扫的双轨游标 |
+| 支付宝 SDK 与账本采集 | [infrastructure/alipay/](../../src/infrastructure/alipay/)、[ledger/](../../src/ledger/)、[alipay-accounts/](../../src/alipay-accounts/) | SDK 验签流程、响应元数据与 SHA-256 指纹校验、正常查账与历史补扫的双轨游标 |
 | 自动对账与人工处置 | [reconciliation/](../../src/reconciliation/) | 金额/时间窗/来源账号匹配条件、确认撤销与争议状态流转 |
-| 回调通知与易支付兼容 | [notifications/](../../src/notifications/)、[epay/](../../src/epay/)、[接入设计](integration-epay-plan.md) | 触发事件类型、协议签名与验签、租约/退避重试、回执判定与同步跳转 |
-| 业务网站与系统设置 | [sites/](../../src/sites/)、[settings/](../../src/settings/) | 不可变 `client_id`、乐观锁 `config_version`、密钥轮换与默认模板继承 |
+| 回调通知与易支付兼容 | [notifications/](../../src/notifications/)、[epay/](../../src/epay/)、[接入设计](integration-epay-plan.md) | 触发事件类型、`webhook_key_id` 与协议签名验签、租约/退避与 `Retry-After`、有界压缩 ACK、已撤销确认拦截与有效域名隔离 |
+| 业务网站与系统设置 | [sites/](../../src/sites/)、[settings/](../../src/settings/) | 不可变 `client_id`、乐观锁 `revision`、密钥轮换与默认模板继承 |
 | SQLite Schema、升级与备份 | [database/](../../src/database/)、[backup/](../../src/backup/) | 迁移校验和不可变性、版本兼容范围、主密钥加密与恢复一致性 |
-| 审计日志与完整性 | [audit/](../../src/audit/)、[audit-routes.ts](../../src/http/audit-routes.ts) | 业务事件/活动记录模型、哈希链与 spool 落盘恢复 |
-| 后台 SPA 与公开收银台 | [web/src/](../../web/src/)、[checkout-view.ts](../../src/shared/checkout-view.ts) | [后台交互约束](../../web/README.md#后台交互约束)、收银台公开数据白名单、SSR/Hydration 一致性 |
+| 审计日志与完整性 | [audit/](../../src/audit/)、[audit-routes.ts](../../src/http/audit-routes.ts) | 核心审计事件/活动记录模型、上下文指纹校验与缓冲异步落盘 |
+| 后台 SPA、收银台工坊与公开收银台 | [web/src/](../../web/src/)、[checkout-view.ts](../../src/shared/checkout-view.ts)、[checkout-themes/](../../src/checkout-themes/) | [后台交互约束](../../web/README.md#后台交互约束)、收银台主题/素材校验与 CSS 沙箱、公开数据白名单、SSR/Hydration 与 1:1 预览一致性 |
 
 测试资产与夹具定位：运行 `rg --files test web/test ui-tests`；HTTP 集成测试夹具见 [http-fixture.ts](../../test/http-fixture.ts)，演示数据生成器见 [preview-demo.ts](../../scripts/preview-demo.ts)。
 
@@ -46,7 +48,7 @@ npm run demo:preview -- --interactive
   └─> OrderService：选定收款账号 -> 分配唯一应付金额 -> 生成收银台令牌 -> 落库
         │
 [账本采集调度]
-  └─> Alipay SDK Adapter：拉取账单 -> 保存原始响应 -> SDK 验签 -> 写入 ledger（正常游标 / 补扫游标分离）
+  └─> Alipay SDK Adapter：拉取账单 -> 验签并保存响应指纹 -> 写入 ledger（正常游标 / 补扫游标分离）
         │
 [对账引擎]
   └─> Reconciliation：按金额 + 付款时间 + 来源账号唯一匹配 -> 确认收款（歧义/异常进入待处理队列）
@@ -63,12 +65,12 @@ npm run demo:preview -- --interactive
 
 | 改动范围 | 必跑命令 | 核对重点 |
 | --- | --- | --- |
-| 后台组件 / 页面 / 交互 | `npm run typecheck:admin && npm run build:admin` | 在可编辑预览中实操受影响流程 |
-| 收银台或共享公开模型 | `npm run typecheck && npm run build:checkout` | 重启后端，验证 SSR 首屏、Hydration、无脚本降级及终态 |
-| 服务端 / 业务逻辑 | `npm run typecheck:server && npm run build:server` | 跑对应单测或在独立实例复现输入/边界输出 |
-| OpenAPI 字段 / 错误码 | 编辑 [openapi.yaml](../../openapi.yaml) → `npm run api:types && npm run typecheck` | 检查 `web/src/api/generated/` diff 及前后端调用方 |
+| 后台组件 / 页面 / 交互 | `npm run typecheck:admin` → `npm run build:admin` | 在可编辑预览中实操受影响流程 |
+| 收银台或共享公开模型 | `npm run typecheck` → `npm run build:checkout` | 重启后端，验证 SSR 首屏、Hydration、无脚本降级及终态 |
+| 服务端 / 业务逻辑 | `npm run typecheck:server` → `npm run build:server` | 在独立实例复现输入，核对边界条件和输出 |
+| OpenAPI 字段 / 错误码 | 编辑 [openapi.yaml](../../openapi.yaml) → `npm run api:types` → `npm run typecheck` | 检查 `web/src/api/generated/` diff 及前后端调用方 |
 | 文档 / 命令 / 链接 / 截图 | `git diff --check` | 核对命令与代码一致、相对路径/锚点有效、Markdown 渲染正常 |
-| 批量功能收口 | `npm run typecheck && npm run build` | 按[日常手工核对](ui-verification.md#日常手工核对)过一遍受影响路径 |
+| 多项功能联调 | `npm run typecheck` → `npm run build` | 按[日常手工核对](ui-verification.md#日常手工核对)过一遍受影响路径 |
 
 - `npm run check`：聚合版本一致性、OpenAPI、类型检查、Node/React 测试与服务端构建。
 - `npm test`：会先构建后台与收银台再执行测试。

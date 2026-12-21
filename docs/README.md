@@ -32,7 +32,7 @@
 
 | 文档 | 内容范围 |
 | --- | --- |
-| [维护、升级与恢复](maintenance.md) | 版本升级与回滚、在线更新器、备份与恢复、密码/白名单重置、查账排查与磁盘维护 |
+| [维护、升级与恢复](maintenance.md) | 版本升级与回滚、版本更新检查、备份与恢复、密码/白名单重置、查账排查与磁盘维护 |
 | [数据与隐私说明](privacy.md) | 数据存储范围、留存与清理策略、访问边界及加密导出说明 |
 | [版本说明](releases/README.md) · [更新日志](../CHANGELOG.md) | 各版本变更记录、兼容性与升级注意事项 |
 | [免责声明](../DISCLAIMER.md) · [安全报告](../SECURITY.md) | 风险责任边界与安全漏洞私密上报方式 |
@@ -42,6 +42,8 @@
 | 文档 | 内容范围 |
 | --- | --- |
 | [开发导航](development/README.md) | 本地启动、模块源码索引、数据流、改动验证矩阵与契约约束 |
+| [1.2.0 开发清单](development/handoff-and-roadmap.md#120-开发清单) | 按账务、商户、后台与工坊、性能与恢复四批推进，完成后按[发布验收](development/handoff-and-roadmap.md#发布验收)核对 |
+| [2.0.0 路线图](development/handoff-and-roadmap.md#200-已定方案) | 原生协议切换、通知调度和 Agent 权限，另列[待决定的问题](development/handoff-and-roadmap.md#待决定的问题)和[候选功能](development/handoff-and-roadmap.md#候选功能) |
 | [前端开发](../web/README.md) | 目录结构、Vite 联调、浏览器基线、组件维护与后台交互不变量 |
 | [开发验证](development/ui-verification.md) | 本地预览参数、手工核对清单、README 截图规范、Playwright 与 Linux 容器回归 |
 | [支付宝 SDK 与易支付接入设计](development/integration-epay-plan.md) | SDK 适配层、易支付协议实现、数据库事务与导出设计 |

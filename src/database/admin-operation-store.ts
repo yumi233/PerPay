@@ -16,11 +16,11 @@ export interface AdminOperationContext {
 }
 export type AdminOperationErrorCode = "admin_operation_conflict" | "work_item_not_found" | "work_item_ended"
   | "site_scope_conflict" | "order_not_found" | "order_already_closed" | "order_already_expired" | "order_close_not_allowed"
-  | "refund_mark_version_conflict" | "refund_mark_not_allowed" | "refund_recording_retired";
+  | "refund_mark_version_conflict" | "refund_mark_not_allowed";
 export class AdminOperationError extends Error {
-  readonly status: 404 | 409 | 410;
+  readonly status: 404 | 409;
   readonly code: AdminOperationErrorCode;
-  constructor(status: 404 | 409 | 410, code: AdminOperationErrorCode, message: string) {
+  constructor(status: 404 | 409, code: AdminOperationErrorCode, message: string) {
     super(message); this.name = "AdminOperationError"; this.status = status; this.code = code;
   }
 }
@@ -33,13 +33,7 @@ export function replayAdminOperation<T>(connection: DatabaseSync, operationId: s
   requestFingerprint: string, actorId: string): T | undefined {
   const row = connection.prepare("SELECT action, actor_id, request_fingerprint, result_json FROM admin_operation_log WHERE operation_id = ?")
     .get(operationId) as { action: string; actor_id: string; request_fingerprint: string; result_json: string } | undefined;
-  if (!row) {
-    if (connection.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'archived_admin_operation_keys'").get() &&
-        connection.prepare("SELECT 1 FROM archived_admin_operation_keys WHERE operation_id = ?").get(operationId)) {
-      throw new AdminOperationError(409, "admin_operation_conflict", "此操作已归档，请刷新后重试");
-    }
-    return undefined;
-  }
+  if (!row) return undefined;
   if (row.action !== action || row.request_fingerprint !== requestFingerprint || row.actor_id !== actorId) {
     throw new AdminOperationError(409, "admin_operation_conflict", "操作编号已经用于其他请求，请刷新后重试");
   }

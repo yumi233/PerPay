@@ -4,18 +4,15 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
 import type { AppDatabase } from "../database/database.ts";
-import { pruneIngestHistory, type IngestRetentionResult } from "./retention.ts";
-import { reconsiderRetiredResponse } from "./request-checkpoints.ts";
-import { hasEvidencePayloads, readEvidencePayload, storeEvidencePayload } from "./evidence-payloads.ts";
-import { findArchivedLedgerEntry, isArchivedOperation } from "../archive/keys.ts";
+import { prepareArchivedLedgerLookup } from "../database/archived-keys.ts";
 import { appendAuditEvent } from "../database/identity-store.ts";
 import type { AccountLogDetail } from "../infrastructure/alipay/types.ts";
+import { siblingProviderAccountKeys } from "../reconciliation/payment-identity.ts";
 import {
   LEDGER_CURSOR_DEFAULT_OVERLAP_MILLISECONDS,
   LEDGER_MAX_RAW_EVENT_BYTES,
   LEDGER_MAX_RAW_PAGE_BYTES,
   LedgerNormalizationError,
-  LedgerPageReconfirmationRequiredError,
   conflictFingerprint,
   ledgerConflictOperationEvidence,
   ledgerConflictOperationFingerprint,
@@ -272,7 +269,6 @@ interface ConflictSummaryRow {
 
 interface PreparedRawEvent {
   readonly rawEventId: string;
-  readonly rawPayload: Uint8Array;
   readonly payloadFingerprint: string;
   readonly externalEventId: string | null;
   readonly occurredAtText: string | null;
@@ -287,8 +283,6 @@ interface PreparedRawEvent {
 
 interface PreparedErrorEvidence {
   readonly httpStatus: number;
-  readonly headersJson: string;
-  readonly rawBody: Uint8Array;
   readonly responseFingerprint: string;
   readonly traceId: string | null;
   readonly signatureVerified: boolean | null;
@@ -297,7 +291,6 @@ interface PreparedErrorEvidence {
 interface PreparedSegmentPage {
   readonly now: number;
   readonly evidence: RawPageEvidence;
-  readonly rawBody: Uint8Array;
   readonly headersJson: string;
   readonly responseHash: string;
 }
@@ -309,12 +302,6 @@ interface RetainedSegmentPage {
   /** True only when this response has not yet been accepted by a terminal segment. */
   readonly shouldNormalize: boolean;
   readonly previousVariantRawPageId: string | null;
-}
-
-interface RetiredRequestReconfirmation {
-  readonly observation: "reconfirmation_required";
-  readonly requestFingerprint: string;
-  readonly previousResponseFingerprint: string;
 }
 
 type PageObservationDisposition = "PROCESSED" | "REJECTED_VARIANT";
@@ -338,10 +325,6 @@ export class LedgerStore {
 
   constructor(database: DatabaseOwner) {
     this.#database = database;
-  }
-
-  pruneIngestHistory(now = Date.now()): IngestRetentionResult {
-    return pruneIngestHistory(this.#database, now);
   }
 
   /** Permanently binds and activates one immutable ledger source generation. */
@@ -545,7 +528,7 @@ export class LedgerStore {
     const retryIntervalMilliseconds = validateRetryIntervalMilliseconds(
       input.retryIntervalMilliseconds ?? DEFAULT_RETRY_INTERVAL_MILLISECONDS,
     );
-    const result = this.#database.write<RecordSegmentPageResult | null>((connection) => {
+    return this.#database.write<RecordSegmentPageResult>((connection) => {
       const run = requireRun(connection, input.ingestRunId);
       if (run.status !== "RUNNING") throw new Error("ingest run is already terminal");
       const segment = requireSegment(connection, input.ingestSegmentId);
@@ -581,10 +564,6 @@ export class LedgerStore {
         prepared,
         observationKind,
       );
-      if (retained.observation === "reconfirmation_required") {
-        recordRetiredRequestReconfirmation(connection, run, segment, retained, prepared, retryIntervalMilliseconds);
-        return null;
-      }
       if (!retained.newlyObserved) {
         throw new Error("pending ingest segment already observed this provider page");
       }
@@ -679,6 +658,9 @@ export class LedgerStore {
           throw new Error("duplicate accepted leaf does not contain its stored raw events");
         }
       } else {
+        const sources = siblingProviderAccountKeys(connection, run.providerAccountKey);
+        const findArchived = prepareArchivedLedgerLookup(connection, sources);
+        const findSibling = prepareSiblingLookup(connection, sources.filter(key => key !== run.providerAccountKey));
         for (const [ordinal, detail] of input.page.details.entries()) {
           const rawEvent = insertRawEvent(
             connection,
@@ -688,7 +670,7 @@ export class LedgerStore {
             detail,
             prepared.now,
           );
-          normalized.push(normalizeAndInsert(connection, rawEvent, prepared.now));
+          normalized.push(normalizeAndInsert(connection, rawEvent, prepared.now, findSibling, findArchived));
         }
       }
       updateRunProgress(connection, run.ingestRunId, input.page.details.length);
@@ -715,9 +697,6 @@ export class LedgerStore {
         rootCompleted,
       };
     });
-    // The checkpoint and retry evidence must commit before reporting the retry.
-    if (result === null) throw new LedgerPageReconfirmationRequiredError();
-    return result;
   }
 
   getNextPendingSegment(ingestRunId: string): IngestSegment | null {
@@ -790,16 +769,14 @@ export class LedgerStore {
       if (run.status !== "RUNNING") throw new Error("ingest run is already terminal");
       const cursor = requireCursor(connection, run.providerAccountKey, scanLaneForKind(run.scanKind));
       const now = clampIngestWriteTime(connection, run, cursor, requestedNow);
-      const sharedEvidence = hasEvidencePayloads(connection);
-      const storedEvidence = errorEvidence ? storeEvidencePayload(connection, errorEvidence.rawBody) : null;
       const inserted = connection
         .prepare(
           `INSERT INTO ingest_errors(
              ingest_error_id, ingest_run_id, provider_account_key, page_no,
-             error_kind, error_code, retryable, http_status, headers_json,
-             raw_body, response_fingerprint, trace_id, signature_verified,
-             details_json, occurred_at${sharedEvidence ? ", raw_body_reference" : ""}
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${sharedEvidence ? ", ?" : ""})`,
+             error_kind, error_code, retryable, http_status,
+             response_fingerprint, trace_id, signature_verified,
+             details_json, occurred_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           randomUUID(),
@@ -810,8 +787,6 @@ export class LedgerStore {
           input.errorCode,
           input.retryable ? 1 : 0,
           errorEvidence?.httpStatus ?? null,
-          errorEvidence?.headersJson ?? null,
-          storedEvidence?.body ?? null,
           errorEvidence?.responseFingerprint ?? null,
           errorEvidence?.traceId ?? null,
           errorEvidence?.signatureVerified === null || errorEvidence === null
@@ -819,8 +794,7 @@ export class LedgerStore {
             : errorEvidence.signatureVerified ? 1 : 0,
           detailsJson,
           now,
-          ...(sharedEvidence ? [storedEvidence?.reference ?? null] : []),
-      );
+        );
       assertChangedOnce(inserted.changes, "ingest error insert");
       if (retryIntervalMilliseconds !== null) {
         recordIngestScheduleFailure(connection, {
@@ -913,15 +887,6 @@ export class LedgerStore {
 
   getRun(ingestRunId: string): IngestRun | null {
     return this.#database.read((connection) => readRun(connection, ingestRunId));
-  }
-
-  getRawPageBody(rawPageId: string): Uint8Array | null {
-    return this.#database.read((connection) => {
-      const row = connection
-        .prepare(`SELECT raw_body${hasEvidencePayloads(connection) ? ", raw_body_reference" : ""} FROM provider_raw_pages WHERE raw_page_id = ?`)
-        .get(rawPageId) as { raw_body: Uint8Array; raw_body_reference?: string | null } | undefined;
-      return row ? readEvidencePayload(connection, row.raw_body, row.raw_body_reference) : null;
-    });
   }
 
   getLedgerEntry(providerAccountKey: string, externalEventId: string): LedgerEntry | null {
@@ -1094,9 +1059,6 @@ export class LedgerStore {
         });
       }
 
-      if (isArchivedOperation(connection, "LEDGER_CONFLICT", { operationId: input.conflictOperationId, operationKey: `admin:${input.conflictOperationId}` })) {
-        throw new LedgerConflictError("ledger_conflict_operation_conflict", "此流水处理操作已归档，操作编号不能再次使用");
-      }
       const conflict = readConflict(connection, input.conflictId);
       if (conflict === null) {
         throw new LedgerConflictError(
@@ -1628,16 +1590,14 @@ function insertRawEvent(
   now: number,
 ): RawEventRecord & PreparedRawEvent {
   const prepared = prepareRawEvent(detail);
-  const sharedEvidence = hasEvidencePayloads(connection);
-  const storedEvidence = storeEvidencePayload(connection, prepared.rawPayload);
   const inserted = connection
     .prepare(
       `INSERT INTO provider_raw_events(
          raw_event_id, raw_page_id, provider_account_key, ordinal,
          external_event_id, occurred_at_text, amount_text, direction_text,
          alipay_order_no, merchant_order_no, trans_memo, other_account, payload_fingerprint,
-         raw_payload, observed_at${sharedEvidence ? ", raw_payload_reference" : ""}
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${sharedEvidence ? ", ?" : ""})`,
+         observed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       prepared.rawEventId,
@@ -1653,9 +1613,7 @@ function insertRawEvent(
       prepared.transMemo,
       prepared.otherAccount,
       prepared.payloadFingerprint,
-      storedEvidence.body,
       now,
-      ...(sharedEvidence ? [storedEvidence.reference] : []),
     );
   assertChangedOnce(inserted.changes, "provider raw event insert");
   return {
@@ -1673,20 +1631,23 @@ function prepareRawEvent(detail: AccountLogDetail): PreparedRawEvent {
   const occurredAtText = boundedString(detail.occurredAt, 128);
   const amountText = boundedString(detail.amount, 128);
   const directionText = boundedString(detail.direction, 64);
-  const alipayOrderNo = boundedString(detail.alipayOrderNo, 128);
-  const merchantOrderValue = detail.merchantOrderNo;
-  const merchantOrderNo = boundedString(merchantOrderValue, 128);
-  const transMemo = boundedString(detail.transMemo, 1024);
-  const otherAccount = boundedString(detail.otherAccount, 256);
+  const alipayOrderRaw = blankToNull(detail.alipayOrderNo);
+  const alipayOrderNo = boundedString(alipayOrderRaw, 128);
+  const merchantOrderRaw = blankToNull(detail.merchantOrderNo);
+  const merchantOrderNo = boundedString(merchantOrderRaw, 128);
+  const transMemoRaw = blankToNull(detail.transMemo);
+  const transMemo = boundedString(transMemoRaw, 1024);
+  const otherAccountRaw = blankToNull(detail.otherAccount);
+  const otherAccount = boundedString(otherAccountRaw, 256);
   if (
     invalidBoundedValue(detail.accountLogId, externalEventId) ||
     invalidBoundedValue(detail.occurredAt, occurredAtText) ||
     invalidBoundedValue(detail.amount, amountText) ||
     invalidBoundedValue(detail.direction, directionText) ||
-    invalidBoundedValue(detail.alipayOrderNo, alipayOrderNo) ||
-    invalidBoundedValue(merchantOrderValue, merchantOrderNo) ||
-    invalidBoundedValue(detail.transMemo, transMemo) ||
-    invalidBoundedValue(detail.otherAccount, otherAccount)
+    invalidBoundedValue(alipayOrderRaw, alipayOrderNo) ||
+    invalidBoundedValue(merchantOrderRaw, merchantOrderNo) ||
+    invalidBoundedValue(transMemoRaw, transMemo) ||
+    invalidBoundedValue(otherAccountRaw, otherAccount)
   ) {
     shapeInvalid = true;
   }
@@ -1713,7 +1674,6 @@ function prepareRawEvent(detail: AccountLogDetail): PreparedRawEvent {
 
   return {
     rawEventId: randomUUID(),
-    rawPayload,
     payloadFingerprint: payloadFingerprint(rawPayload),
     externalEventId,
     occurredAtText,
@@ -1727,10 +1687,30 @@ function prepareRawEvent(detail: AccountLogDetail): PreparedRawEvent {
   };
 }
 
+function prepareSiblingLookup(connection: DatabaseSync, keys: readonly string[]) {
+  if (!keys.length) return null;
+  // Only the later copy reports the difference on a rescan. Comparing both
+  // directions would open a second reminder for the same pair of records.
+  const statement = connection.prepare(
+    `SELECT ${LEDGER_ENTRY_COLUMNS} FROM ledger_entries
+      WHERE external_event_id = ? AND provider_account_key IN (SELECT value FROM json_each(?))
+        AND semantic_fingerprint != ?
+        AND (? IS NULL OR rowid < (SELECT rowid FROM ledger_entries WHERE ledger_entry_id = ?))
+      ORDER BY rowid LIMIT 1`,
+  );
+  const sources = JSON.stringify(keys);
+  return (externalId: string, fingerprint: string, currentId: string | null) => {
+    const row = statement.get(externalId, sources, fingerprint, currentId, currentId) as LedgerEntryRow | undefined;
+    return row ? mapLedgerEntry(row) : null;
+  };
+}
+
 function normalizeAndInsert(
   connection: DatabaseSync,
   rawEvent: RawEventRecord & PreparedRawEvent,
   now: number,
+  findSibling: ReturnType<typeof prepareSiblingLookup>,
+  findArchived: ReturnType<typeof prepareArchivedLedgerLookup>,
 ): PageNormalizationResult {
   if (rawEvent.shapeInvalid) {
     const conflict = insertNormalizationConflict(
@@ -1765,6 +1745,9 @@ function normalizeAndInsert(
     occurredAtPrecisionMilliseconds = parsedOccurrence.precisionMilliseconds;
     amountCents = parseAmountCents(rawEvent.amountText);
     direction = parseDirection(rawEvent.directionText);
+    if (direction === "CREDIT" && rawEvent.amountText?.trimStart().startsWith("-")) {
+      throw new LedgerNormalizationError("INVALID_AMOUNT", "账单金额为负数，收支方向却标为收入");
+    }
   } catch (error) {
     const type = error instanceof LedgerNormalizationError ? error.code : "INVALID_SHAPE";
     const message = error instanceof Error ? error.message : "provider event normalization failed";
@@ -1796,17 +1779,84 @@ function normalizeAndInsert(
     rawEvent.providerAccountKey,
     rawEvent.externalEventId,
   );
-  const archived = existing ? undefined : findArchivedLedgerEntry(connection, rawEvent.providerAccountKey, rawEvent.externalEventId);
+  const archived = existing
+    ? undefined
+    : findArchived(rawEvent.externalEventId);
   if (archived) {
-    if (archived.semanticFingerprint === semantics) return { kind: "archived_duplicate", ledgerEntryId: archived.ledgerEntryId, archiveId: archived.archiveId, rawEventId: rawEvent.rawEventId };
+    if (archived.semanticFingerprint === semantics) {
+      return {
+        kind: "archived_duplicate",
+        ledgerEntryId: archived.ledgerEntryId,
+        archiveId: archived.archiveId,
+        rawEventId: rawEvent.rawEventId,
+      };
+    }
     const conflict = insertConflict(connection, {
-      providerAccountKey: rawEvent.providerAccountKey, conflictType: "DUPLICATE_EXTERNAL_ID", rawPageId: rawEvent.rawPageId,
-      rawEventId: rawEvent.rawEventId, existingLedgerEntryId: null, externalEventId: rawEvent.externalEventId,
-      existingSemanticFingerprint: archived.semanticFingerprint, incomingSemanticFingerprint: semantics,
-      details: { reason: "已归档流水的内容与本次查询结果不一致", archived_ledger_entry_id: archived.ledgerEntryId, archive_id: archived.archiveId },
-      fingerprintParts: ["DUPLICATE_EXTERNAL_ID", rawEvent.externalEventId, archived.semanticFingerprint, semantics], now,
+      providerAccountKey: rawEvent.providerAccountKey,
+      conflictType: "DUPLICATE_EXTERNAL_ID",
+      rawPageId: rawEvent.rawPageId,
+      rawEventId: rawEvent.rawEventId,
+      existingLedgerEntryId: null,
+      externalEventId: rawEvent.externalEventId,
+      existingSemanticFingerprint: archived.semanticFingerprint,
+      incomingSemanticFingerprint: semantics,
+      details: {
+        reason: "已归档流水的内容与本次查询结果不一致",
+        archived_ledger_entry_id: archived.ledgerEntryId,
+        archive_id: archived.archiveId,
+      },
+      fingerprintParts: [
+        "DUPLICATE_EXTERNAL_ID",
+        rawEvent.externalEventId,
+        archived.semanticFingerprint,
+        semantics,
+      ],
+      now,
     });
     return { kind: "conflict", conflict, rawEventId: rawEvent.rawEventId };
+  }
+  const sibling = findSibling && (!existing || existing.semanticFingerprint === semantics)
+    ? findSibling(rawEvent.externalEventId, semantics, existing?.ledgerEntryId ?? null)
+    : null;
+  let recordedConflict: LedgerConflict | undefined;
+  if (sibling) {
+    // A change in masking or memo alone can be reviewed against the original
+    // without creating a second, permanently incompatible ledger entry.
+    const bothRecorded = existing !== null ||
+      sibling.amountCents !== amountCents || sibling.direction !== direction ||
+      sibling.occurredAt !== occurredAt || sibling.occurredAtPrecisionMilliseconds !== occurredAtPrecisionMilliseconds ||
+      sibling.alipayOrderNo !== rawEvent.alipayOrderNo || sibling.merchantOrderNo !== merchantOrderNo;
+    const conflict = insertConflict(connection, {
+      providerAccountKey: rawEvent.providerAccountKey,
+      conflictType: "DUPLICATE_EXTERNAL_ID",
+      rawPageId: rawEvent.rawPageId,
+      rawEventId: rawEvent.rawEventId,
+      // The v54 foreign key only allows entries owned by this raw event's source.
+      existingLedgerEntryId: null,
+      externalEventId: rawEvent.externalEventId,
+      existingSemanticFingerprint: sibling.semanticFingerprint,
+      incomingSemanticFingerprint: semantics,
+      details: {
+        reason: bothRecorded
+          ? "不同来源已记录同一流水号的两份冲突账目。请核对支付宝账单，两份记录均保留且不能再次认款。"
+          : "同一流水号在不同来源的对方账户或备注不一致。核对后可保留原流水。",
+        sibling_ledger_entry_id: sibling.ledgerEntryId,
+        both_recorded: bothRecorded,
+        existing_occurred_at_precision_milliseconds: sibling.occurredAtPrecisionMilliseconds,
+        incoming_occurred_at_precision_milliseconds: occurredAtPrecisionMilliseconds,
+      },
+      fingerprintParts: [
+        "DUPLICATE_EXTERNAL_ID", rawEvent.externalEventId, sibling.semanticFingerprint, semantics,
+        sibling.occurredAtPrecisionMilliseconds, occurredAtPrecisionMilliseconds,
+      ],
+      now,
+    });
+    if (!bothRecorded || existing) {
+      return conflict.status === "OPEN"
+        ? { kind: "conflict", conflict, rawEventId: rawEvent.rawEventId }
+        : { kind: "duplicate", entry: existing ?? sibling, rawEventId: rawEvent.rawEventId };
+    }
+    recordedConflict = conflict;
   }
   if (existing) {
     const precisionOnlyDifference =
@@ -1883,7 +1933,7 @@ function normalizeAndInsert(
     );
   assertChangedOnce(inserted.changes, "ledger entry insert");
   const entry = requireLedgerEntry(connection, ledgerEntryId);
-  return { kind: "created", entry, rawEventId: rawEvent.rawEventId };
+  return { kind: "created", entry, rawEventId: rawEvent.rawEventId, ...(recordedConflict && { conflict: recordedConflict }) };
 }
 
 function insertNormalizationConflict(
@@ -2073,9 +2123,11 @@ function readConflictDetail(
   if (conflict.rawEventId !== null && incomingEvent === null) {
     throw new Error("ledger conflict incoming event cannot be read");
   }
-  const existingLedgerEntry = conflict.existingLedgerEntryId === null
+  const siblingId = conflict.details.sibling_ledger_entry_id;
+  const existingId = conflict.existingLedgerEntryId ?? (typeof siblingId === "string" ? siblingId : null);
+  const existingLedgerEntry = existingId === null
     ? null
-    : requireLedgerEntry(connection, conflict.existingLedgerEntryId);
+    : requireLedgerEntry(connection, existingId);
   const resolutionOperation = conflict.resolutionOperationId === null
     ? null
     : readConflictOperation(connection, conflict.resolutionOperationId);
@@ -2170,9 +2222,6 @@ function insertConflictOperation(
     readonly now: number;
   },
 ): LedgerConflictOperation {
-  if (isArchivedOperation(connection, "LEDGER_CONFLICT", { operationId: input.conflictOperationId, operationKey: input.operationKey })) {
-    throw new LedgerConflictError("ledger_conflict_operation_conflict", "此流水处理操作已归档，操作编号不能再次使用");
-  }
   const requestJson = JSON.stringify(ledgerConflictOperationEvidence(input.request));
   if (Buffer.byteLength(requestJson, "utf8") > 8192) {
     throw new RangeError("ledger conflict operation request exceeds the persistence limit");
@@ -2228,7 +2277,8 @@ function assertAdministratorConflictAction(
   action: ResolveLedgerConflictInput["action"],
 ): void {
   const allowed =
-    (conflict.conflictType === "DUPLICATE_EXTERNAL_ID" && action === "KEEP_EXISTING") ||
+    (conflict.conflictType === "DUPLICATE_EXTERNAL_ID" && action === "KEEP_EXISTING" &&
+      !conflict.details.both_recorded) ||
     (conflict.conflictType !== "RAW_PAGE_VARIANT" &&
       conflict.conflictType !== "DUPLICATE_EXTERNAL_ID" &&
       action === "ACKNOWLEDGE_ISOLATED");
@@ -2426,7 +2476,6 @@ function prepareSegmentPage(input: RecordSegmentPageInput): PreparedSegmentPage 
   return {
     now,
     evidence,
-    rawBody,
     headersJson: serializeHeaders(evidence.headers),
     responseHash: responseFingerprint(rawBody),
   };
@@ -2484,7 +2533,7 @@ function retainSegmentPage(
   page: RecordSegmentPageInput["page"],
   prepared: PreparedSegmentPage,
   observationKind: SegmentObservationKind,
-): RetainedSegmentPage | RetiredRequestReconfirmation {
+): RetainedSegmentPage {
   const requestHash = requestFingerprint(
     run.providerAccountKey,
     segment.windowStart,
@@ -2499,14 +2548,6 @@ function retainSegmentPage(
     requestHash,
     prepared.responseHash,
   );
-  if (latest === null && existingExact === null) {
-    const previousResponseFingerprint = reconsiderRetiredResponse(
-      connection, run.providerAccountKey, requestHash, prepared.responseHash, prepared.now, segment.windowEnd,
-    );
-    if (previousResponseFingerprint !== null) {
-      return { observation: "reconfirmation_required", requestFingerprint: requestHash, previousResponseFingerprint };
-    }
-  }
   if (existingExact !== null) {
     if (
       existingExact.windowStart !== segment.windowStart ||
@@ -2525,16 +2566,14 @@ function retainSegmentPage(
   let retainedPage = existingExact;
   if (retainedPage === null) {
     const rawPageId = randomUUID();
-    const sharedEvidence = hasEvidencePayloads(connection);
-    const storedEvidence = storeEvidencePayload(connection, prepared.rawBody);
     const inserted = connection
       .prepare(
         `INSERT INTO provider_raw_pages(
            raw_page_id, ingest_run_id, provider_account_key, window_start,
            window_end, page_no, page_size, total_size, has_more,
            request_fingerprint, response_fingerprint, http_status,
-           headers_json, raw_body, trace_id, signature_verified, received_at${sharedEvidence ? ", raw_body_reference" : ""}
-         ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${sharedEvidence ? ", ?" : ""})`,
+           trace_id, signature_verified, received_at
+         ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         rawPageId,
@@ -2548,12 +2587,9 @@ function retainSegmentPage(
         requestHash,
         prepared.responseHash,
         prepared.evidence.httpStatus,
-        prepared.headersJson,
-        storedEvidence.body,
         prepared.evidence.traceId,
         1,
         prepared.now,
-        ...(sharedEvidence ? [storedEvidence.reference] : []),
       );
     assertChangedOnce(inserted.changes, "provider raw segment page insert");
     retainedPage = requireRawPage(connection, rawPageId);
@@ -2768,41 +2804,6 @@ function hasPendingSegments(connection: DatabaseSync, ingestRunId: string): bool
     )
     .get(ingestRunId) as { pending: bigint | number };
   return Number(row.pending) === 1;
-}
-
-function recordRetiredRequestReconfirmation(
-  connection: DatabaseSync,
-  run: IngestRun,
-  segment: IngestSegment,
-  request: RetiredRequestReconfirmation,
-  prepared: PreparedSegmentPage,
-  retryIntervalMilliseconds: number,
-): void {
-  const sharedEvidence = hasEvidencePayloads(connection);
-  const storedEvidence = storeEvidencePayload(connection, prepared.rawBody);
-  connection.prepare(`INSERT INTO ingest_errors(
-    ingest_error_id, ingest_run_id, provider_account_key, page_no, error_kind, error_code, retryable,
-    http_status, headers_json, raw_body, response_fingerprint, trace_id, signature_verified, details_json, occurred_at${sharedEvidence ? ", raw_body_reference" : ""}
-  ) VALUES (?, ?, ?, 1, 'pagination', 'pagination_reconfirmation_required', 1, ?, ?, ?, ?, ?, 1, ?, ?${sharedEvidence ? ", ?" : ""})`).run(
-    randomUUID(), run.ingestRunId, run.providerAccountKey, prepared.evidence.httpStatus,
-    prepared.headersJson, storedEvidence.body, prepared.responseHash, prepared.evidence.traceId,
-    JSON.stringify({ ingest_segment_id: segment.ingestSegmentId, window_start: segment.windowStart,
-      window_end: segment.windowEnd, request_fingerprint: request.requestFingerprint,
-      previous_response_fingerprint: request.previousResponseFingerprint,
-      incoming_response_fingerprint: prepared.responseHash }), prepared.now,
-    ...(sharedEvidence ? [storedEvidence.reference] : []),
-  );
-  recordIngestScheduleFailure(connection, {
-    providerAccountKey: run.providerAccountKey, errorCode: "pagination_reconfirmation_required", retryable: true,
-    intervalMilliseconds: Math.min(retryIntervalMilliseconds, PAGINATION_VARIANT_RETRY_MAXIMUM_MILLISECONDS),
-    retryAfterSeconds: null, now: prepared.now,
-  });
-  const cursor = requireCursor(connection, run.providerAccountKey, scanLaneForKind(run.scanKind));
-  const yielded = connection.prepare(`UPDATE ledger_cursors SET updated_at = ?, version = version + 1
-    WHERE provider_account_key = ? AND scan_lane = ? AND version = ? AND complete = 0`).run(
-      Math.max(prepared.now, cursor.updatedAt), cursor.providerAccountKey, cursor.scanLane, cursor.version,
-    );
-  assertChangedOnce(yielded.changes, "ledger cursor yield for retired request confirmation");
 }
 
 function failPaginationVariant(
@@ -3231,10 +3232,9 @@ function prepareErrorEvidence(evidence: RawErrorEvidence | undefined): PreparedE
   if (evidence.traceId !== null && (evidence.traceId.length < 1 || evidence.traceId.length > 256)) {
     throw new RangeError("provider error trace ID is invalid");
   }
+  serializeHeaders(evidence.headers);
   return {
     httpStatus: evidence.httpStatus,
-    headersJson: serializeHeaders(evidence.headers),
-    rawBody,
     responseFingerprint: responseFingerprint(rawBody),
     traceId: evidence.traceId,
     signatureVerified: evidence.signatureVerified,
@@ -3284,6 +3284,11 @@ function parseJsonObject(value: string, label: string): Record<string, unknown> 
     throw new Error(`${label} is invalid`);
   }
   return parsed as Record<string, unknown>;
+}
+
+function blankToNull(value: unknown): unknown {
+  if (typeof value === "string" && !value.includes("\0") && value.trim().length === 0) return null;
+  return value;
 }
 
 function boundedString(value: unknown, maximum: number): string | null {
